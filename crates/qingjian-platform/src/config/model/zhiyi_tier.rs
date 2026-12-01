@@ -15,8 +15,11 @@ pub enum ZhiyiTier {
 }
 
 impl ZhiyiTier {
-    /// 全部取值，设置界面按这个顺序列出。
+    /// 全部取值，支持按电源自动切档的平台按这个顺序列出。
     pub const ALL: [Self; 4] = [Self::Auto, Self::Saver, Self::Balanced, Self::Accurate];
+
+    /// 手动三档，尚未接电源检测的平台只列出这三项。
+    pub const MANUAL: [Self; 3] = [Self::Saver, Self::Balanced, Self::Accurate];
 
     /// 配置文件里的写法。
     pub fn key(self) -> &'static str {

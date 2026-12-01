@@ -189,7 +189,7 @@ impl Host {
                     ?resolved,
                     on_battery = power::on_battery(),
                     low_power = power::low_power_mode(),
-                    "知意自动档位已按电源状态更新"
+                    "zhiyi auto tier updated from power state"
                 );
             }
         } else {
