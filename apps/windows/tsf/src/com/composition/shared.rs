@@ -1,8 +1,15 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::TextServices::{ITfComposition, ITfContext};
+use windows::core::Interface;
 
+use qingjian_platform::protocol::{Frame, ScreenRect};
+
+use crate::com::candidate_list::CandidateList;
+use crate::com::candidates::{CandidateWindow, Style};
+use crate::com::log::log;
 use crate::com::service::SharedClient;
 
 /// `TextService`、编辑会话、组句 sink、轮询定时器之间共享的组句状态（STA 单线程，`Rc` 传递）。
@@ -10,12 +17,31 @@ pub(crate) struct Shared {
     /// 当前活动的组句，跨按键存活。
     composition: RefCell<Option<ITfComposition>>,
 
+    /// 最近一次写进文档的组句文字；符号面板翻译组的译文靠轮询送来，对比它才知道要不要补写。
+    preedit: RefCell<String>,
+
     /// Server 上次回的帧非空；决定 `OnTestKeyDown` 要不要吃功能键。
     composing: Cell<bool>,
+
+    /// 上一记退格刚把组句删空（Server 回 `Deleted`、`composing` 随之变 false）。
+    ///
+    /// 只有这个状态为真时，自动重复的退格才该被吃下来交给 Server 判 ——
+    /// 否则会把系统自己的自动重复打断，没在组句时长按退格就只删得掉一个字（issue #932）。
+    emptied_backspace: Cell<bool>,
+
+    /// 这一段最近报给 Server 的候选窗锚点：之后量不到光标时沿用它，不追着鼠标走。组句结束时清掉。
+    anchor: Cell<Option<ScreenRect>>,
 
     /// 这一段的输入框状态（私密与否、光标前文）已经报给 Server 了。
     /// 行内模式下靠「组句刚起」判断，`preedit = window` 模式应用里没有组句，得另记一个标记。
     context_reported: Cell<bool>,
+
+    /// 当前上下文声明了私密 / 密码 / PIN（`IS_PRIVATE`、`IS_PASSWORD` 等）：即使开了 debug 日志也不记输入事件。
+    /// 同一上下文里保留到换输入框或失焦，确保连续输入下一段时的首键同样静音。
+    private: Cell<bool>,
+
+    /// Server 上次回的帧说面板停在翻译框（[`Frame::panel_text_box`]）：Ctrl+A 交给 Server 全选框里的字。
+    text_box: Cell<bool>,
 
     /// 「翻译选中文字」评审进行中：所有键交给 Server 定接受 / 取消，轮询定时器照常拉云端译文。
     translating: Cell<bool>,
@@ -29,22 +55,59 @@ pub(crate) struct Shared {
     /// 本线程当前有键盘焦点（`OnSetFocus`）；轮询定时器只在前台时问状态条的切模式请求。
     foreground: Cell<bool>,
 
+    /// 给 Chromium 系应用挪光标时模拟的 Shift 事件还有几个没经过击键 sink；它们不算用户按的，单击 Shift 的判定要跳过。
+    injected_shift: Cell<u32>,
+
     /// 与 `TextService` 共用的引擎客户端；DLL 侧结束组句时要通知 Server 收候选窗口（它无从知晓）。
     client: SharedClient,
+
+    /// 给自己画候选的应用（全屏游戏）的候选列表；应用自己画时不报光标位置，Server 就不画候选窗。
+    candidate_list: CandidateList,
+
+    /// 系统界面宿主里的进程内候选窗；只在 `immersive` 为真时建、显示。
+    candidate_window: RefCell<Option<CandidateWindow>>,
+
+    /// 最近一帧：轮询送来新帧时进程内候选窗按它原地重画（那时没有按键、也没有编辑会话）。
+    last_frame: RefCell<Frame>,
+
+    /// 进程内候选窗这一段的锚点（组句范围的屏幕矩形）。
+    candidate_anchor: Cell<Option<ScreenRect>>,
+
+    /// Server 下发的候选窗画法（字号 / 字重 / 倒排）。
+    candidate_style: Cell<Style>,
+
+    /// 当前这一段是不是系统界面宿主（Server 自绘窗会被盖住）。
+    immersive: Cell<bool>,
 }
 
 impl Shared {
     pub(crate) fn new(client: SharedClient) -> Rc<Self> {
         Rc::new(Self {
             composition: RefCell::new(None),
+            preedit: RefCell::new(String::new()),
             composing: Cell::new(false),
+            emptied_backspace: Cell::new(false),
+            anchor: Cell::new(None),
             context_reported: Cell::new(false),
+            private: Cell::new(false),
+            text_box: Cell::new(false),
             translating: Cell::new(false),
             last_context: RefCell::new(None),
             server_stale: Cell::new(false),
             foreground: Cell::new(false),
+            injected_shift: Cell::new(0),
             client,
+            candidate_list: CandidateList::default(),
+            candidate_window: RefCell::new(None),
+            last_frame: RefCell::new(Frame::default()),
+            candidate_anchor: Cell::new(None),
+            candidate_style: Cell::new(Style::default()),
+            immersive: Cell::new(false),
         })
+    }
+
+    pub(crate) fn candidate_list(&self) -> &CandidateList {
+        &self.candidate_list
     }
 
     pub(crate) fn foreground(&self) -> bool {
@@ -60,23 +123,72 @@ impl Shared {
     }
 
     pub(crate) fn set_last_context(&self, context: Option<ITfContext>) {
-        *self.last_context.borrow_mut() = context;
+        let mut slot = self.last_context.borrow_mut();
+        let same = match (slot.as_ref(), context.as_ref()) {
+            (Some(old), Some(new)) => old.as_raw() == new.as_raw(),
+            _ => false,
+        };
+        if !same {
+            self.private.set(false);
+        }
+        *slot = context;
+    }
+
+    pub(crate) fn is_private(&self) -> bool {
+        self.private.get()
+    }
+
+    pub(crate) fn set_private(&self, value: bool) {
+        self.private.set(value);
     }
 
     pub(crate) fn take_server_stale(&self) -> bool {
         self.server_stale.replace(false)
     }
 
+    pub(crate) fn preedit(&self) -> String {
+        self.preedit.borrow().clone()
+    }
+
+    pub(crate) fn set_preedit(&self, text: &str) {
+        text.clone_into(&mut self.preedit.borrow_mut());
+    }
+
     pub(crate) fn composing(&self) -> bool {
         self.composing.get()
     }
 
+    /// 上一记退格把组句删空了：下一记自动重复要吞掉交给 Server 判（issue #932）。
+    pub(crate) fn emptied_backspace(&self) -> bool {
+        self.emptied_backspace.get()
+    }
+
+    /// 记下这一记退格有没有把组句删空。
+    pub(crate) fn set_emptied_backspace(&self, value: bool) {
+        self.emptied_backspace.set(value);
+    }
+
     pub(crate) fn set_composing(&self, value: bool) {
         self.composing.set(value);
-        // 组句结束：下一段重新报输入框状态。
-        if !value {
-            self.context_reported.set(false);
+        // 新一段组句开始：「刚删空」属于上一段，到此作废
+        if value {
+            self.emptied_backspace.set(false);
         }
+        // 组句结束：下一段重新报输入框状态、重新定锚点；进程内候选窗一并收起。
+        if !value {
+            self.text_box.set(false);
+            self.context_reported.set(false);
+            self.anchor.set(None);
+            self.hide_remote_candidates();
+        }
+    }
+
+    pub(crate) fn anchor(&self) -> Option<ScreenRect> {
+        self.anchor.get()
+    }
+
+    pub(crate) fn set_anchor(&self, anchor: Option<ScreenRect>) {
+        self.anchor.set(anchor);
     }
 
     pub(crate) fn context_reported(&self) -> bool {
@@ -85,6 +197,94 @@ impl Shared {
 
     pub(crate) fn set_context_reported(&self, value: bool) {
         self.context_reported.set(value);
+    }
+
+    /// 按 Server 回的帧记下在不在组句、面板是不是停在翻译框，并留下最近一帧给进程内候选窗重画。
+    pub(crate) fn follow_frame(&self, frame: &Frame) {
+        self.set_last_frame(frame);
+        self.set_composing(!frame.is_empty());
+        self.text_box.set(frame.panel_text_box);
+    }
+
+    /// Server 下发了新的画法（字号 / 字重 / 倒排）：登记下来，进程内候选窗下次显示按新值重建字体。
+    pub(crate) fn set_candidate_style(&self, style: Style) {
+        if self.candidate_style.get() == style {
+            return;
+        }
+        self.candidate_style.set(style);
+        if let Some(window) = self.candidate_window.borrow().as_ref() {
+            window.set_style(style);
+        }
+    }
+
+    /// 最近一帧：轮询送来新帧时进程内候选窗按它原地重画。
+    pub(crate) fn set_last_frame(&self, frame: &Frame) {
+        *self.last_frame.borrow_mut() = frame.clone();
+    }
+
+    /// 这一段落在系统界面宿主里：候选窗改由本进程画，不把光标位置报给 Server（它那扇会被盖住）。
+    pub(crate) fn show_remote_candidates(&self, anchor: ScreenRect, host: u64) {
+        // 换宿主（开始屏幕 → 任务栏搜索等）：旧窗的 owner 是旧宿主，z-band 跟着旧的走，重建。
+        let same_host = self
+            .candidate_window
+            .borrow()
+            .as_ref()
+            .is_some_and(|window| window.host().0 as u64 == host);
+        if !same_host {
+            self.hide_remote_candidates();
+            // 先放掉旧窗：它的 `Drop` 会清掉点击状态，不能让它清到新窗头上。
+            *self.candidate_window.borrow_mut() = None;
+            match CandidateWindow::new(HWND(host as _), self.client.clone()) {
+                Ok(window) => {
+                    window.set_style(self.candidate_style.get());
+                    *self.candidate_window.borrow_mut() = Some(window);
+                    log(&format!("tsf candidate window created host={host:#x}"));
+                }
+                Err(error) => log(&format!(
+                    "failed to create tsf candidate window, keeping server drawing: {error}"
+                )),
+            }
+        }
+        self.immersive.set(self.candidate_window.borrow().is_some());
+        self.candidate_anchor.set(Some(anchor));
+        self.refresh_remote();
+    }
+
+    /// 按最近一帧与锚点重画进程内候选窗；没在组句 / 没有锚点时收起。
+    pub(crate) fn refresh_remote(&self) {
+        if !self.immersive.get() {
+            return;
+        }
+        let anchor = self.candidate_anchor.get();
+        let window = self.candidate_window.borrow();
+        let Some(window) = window.as_ref() else {
+            return;
+        };
+        let frame = self.last_frame.borrow();
+        // 符号面板由 Server 画（这一帧的候选是空壳），本进程这扇窗让位。
+        match anchor {
+            Some(anchor) if !frame.is_empty() && !frame.symbol_panel => {
+                window.show(&frame, rect(anchor));
+            }
+            _ => window.hide(),
+        }
+    }
+
+    /// 候选是不是正由本进程这扇窗画。
+    pub(crate) fn remote_active(&self) -> bool {
+        self.immersive.get() && self.candidate_window.borrow().is_some()
+    }
+
+    /// 收起进程内候选窗（组句结束 / 换回普通宿主）。
+    pub(crate) fn hide_remote_candidates(&self) {
+        self.immersive.set(false);
+        if let Some(window) = self.candidate_window.borrow().as_ref() {
+            window.hide();
+        }
+    }
+
+    pub(crate) fn text_box(&self) -> bool {
+        self.text_box.get()
     }
 
     pub(crate) fn translating(&self) -> bool {
@@ -104,6 +304,22 @@ impl Shared {
         }
     }
 
+    pub(super) fn ignore_shift_events(&self, count: u32) {
+        self.injected_shift.set(self.injected_shift.get() + count);
+    }
+
+    /// 失焦时清掉：模拟的 Shift 没回到本线程（焦点刚好切走），留着会吞掉用户之后真按的一次。
+    pub(crate) fn clear_injected_shift(&self) {
+        self.injected_shift.set(0);
+    }
+
+    /// 这个 Shift 事件是模拟的：消耗一个计数并返回 `true`。
+    pub(crate) fn take_injected_shift(&self) -> bool {
+        let left = self.injected_shift.get();
+        self.injected_shift.set(left.saturating_sub(1));
+        left > 0
+    }
+
     pub(crate) fn has_composition(&self) -> bool {
         self.composition.borrow().is_some()
     }
@@ -121,16 +337,20 @@ impl Shared {
         self.composition.borrow_mut().take()
     }
 
-    /// 组句结束（应用终止组句 / 断线 / 失焦上屏）：不再当作在组句，并让 Server 收候选窗口。
+    /// 组句结束（应用终止组句 / 断线 / 失焦上屏）：不再当作在组句，收起应用的候选列表，并让 Server 收候选窗口。
     pub(crate) fn end_composing(&self) {
         self.composing.set(false);
+        self.text_box.set(false);
         self.translating.set(false);
+        self.candidate_list.end();
+        self.hide_remote_candidates();
         self.hide_candidates();
     }
 
     /// 清掉一切本地组句状态，不碰文档。
     pub(crate) fn reset(&self) {
         self.set_composition(None);
+        self.set_preedit("");
         self.set_last_context(None);
         self.end_composing();
     }
@@ -139,5 +359,15 @@ impl Shared {
     pub(super) fn terminated(&self) {
         self.reset();
         self.server_stale.set(true);
+    }
+}
+
+/// 协议里的屏幕矩形换成 Win32 矩形（进程内候选窗摆位用）。
+fn rect(anchor: ScreenRect) -> windows::Win32::Foundation::RECT {
+    windows::Win32::Foundation::RECT {
+        left: anchor.left,
+        top: anchor.top,
+        right: anchor.right,
+        bottom: anchor.bottom,
     }
 }

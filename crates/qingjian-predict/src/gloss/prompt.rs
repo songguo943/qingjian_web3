@@ -2,6 +2,9 @@
 
 use qingjian_core::{FilledGloss, Language, PartOfSpeech, Sense, Translation};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::reply::{self, ReplySchema};
 
 /// 每个词最多留几条译词。
 const MAX_SENSES: usize = Translation::MAX_SENSES;
@@ -72,6 +75,33 @@ pub fn system_prompt(language: Language) -> &'static str {
     }
 }
 
+/// 回复的 JSON 形状，和系统提示一致；读音 r 只有日文要。
+pub fn reply_schema(language: Language) -> ReplySchema {
+    let sense = if language == Language::Japanese {
+        reply::object(
+            json!({ "t": { "type": "string" }, "r": { "type": "string" } }),
+            &["t", "r"],
+        )
+    } else {
+        reply::object(json!({ "t": { "type": "string" } }), &["t"])
+    };
+    let item = reply::object(
+        json!({
+            "w": { "type": "string" },
+            "pos": { "type": "string" },
+            "senses": { "type": "array", "items": sense },
+        }),
+        &["w", "pos", "senses"],
+    );
+    ReplySchema::new(
+        "gloss",
+        reply::object(
+            json!({ "items": { "type": "array", "items": item } }),
+            &["items"],
+        ),
+    )
+}
+
 #[derive(Serialize)]
 struct UserMessage<'a> {
     words: &'a [String],
@@ -137,6 +167,9 @@ pub fn parse_reply(content: &str, language: Language, words: &[String]) -> Vec<F
                 part_of_speech,
                 text,
                 reading,
+                // 模型给的读音只可能是日语假名（上面按 kana 过滤）；英文音标由 Core 从随包音标表查，
+                // 不采信模型生成的 IPA——那很容易编得看着像但不对
+                pronunciation: None,
                 fresh: false,
             });
             if senses.len() == MAX_SENSES {

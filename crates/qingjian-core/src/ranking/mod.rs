@@ -16,12 +16,19 @@
 //! 8. 敲的原音节优先，词长短者优先，最后按字符串稳定排序保证结果可复现
 //!
 //! 词库静态词频只用于预选（命中太多时先按词频砍到够排的量）与兜底。
+//!
+//! 排完再由 [`arrange`] 按类别重排一次：首音节的单字不被猜出来的长词、拆开音节的读法与几十个同音整词挤到几页之后；
+//! 整句、emoji 插完、选词模型重排后 [`keep_single_char_on_first_page`] 再保证第一个单字在第一页。
 
+mod first_page;
 mod scored;
+mod single_chars;
 
 use std::collections::{HashMap, HashSet};
 
+pub use first_page::{FIRST_SINGLE_CHAR_BY, keep_single_char_on_first_page};
 pub use scored::{PreselectKey, Scored, SortKey};
+pub use single_chars::keep_only_single_chars;
 
 /// 选择次数在同一组里至少占最高者的 1/[`CONTENTION_RATIO`] 才算进入竞争圈。
 pub const CONTENTION_RATIO: u32 = 2;
@@ -74,6 +81,41 @@ pub const WEIGHT_CAP: u32 = 20;
 
 /// 模糊音命中扣的分（词频减半）。敲错变体的代价见 `correction::TypoKind`。
 pub const FUZZY_PENALTY: f64 = std::f64::consts::LN_2;
+
+/// 预测补全（以输入为前缀、多出几个没敲的音节的长词：`shishan` → 时尚潮流）排在前缀词之前的最多条数，其余排到前缀词后面。
+/// 整段没有词时第二页起就该是逐字选的单字（`shishan` 要 屎山，词库里没有），而不是几十个猜出来的长词。
+pub const COMPLETIONS_BEFORE_PREFIXES: usize = 3;
+
+/// 首音节单字之前最多几个词（整词、猜测、前缀词合计，主词库的优先）：其余的都排到单字后面。
+/// 候选按句子、词、单字分段，词不多占位置：`ceshi` 给 测试 侧石 侧视 几个就是 测 侧 册，词库里没有想要的词时
+/// 第一二页就能逐字选（#769、#812）；长句的前缀词绝大多数凑不成话（`niyouhualema` 的 你邮、泥涌、尼永）。
+pub const WORDS_BEFORE_SINGLE_CHARS: usize = 6;
+
+/// 多音节输入时首音节的单字单独留这么多个（不和词一起预选）：简拼 `ss` 读得出几万个两字词，
+/// 合在一起按覆盖字母数预选会把单字全砍掉；几页够逐字选了。
+pub const FIRST_SYLLABLE_CHARS_KEPT: usize = 100;
+
+/// 首音节其余单字之前至多排几个词（含单字前的 [`WORDS_BEFORE_SINGLE_CHARS`] 个），再多的排到全部单字之后。
+/// 简拼 `ss` 读得出几千个两字词，不封顶时单字要翻五十多页。按输入日志定：冻结日志与一份本机日志共一万四千条
+/// 多音节选词，没有一条选在第 30 位以后（最靠后第 29 位，99% 在前 4 位）。
+pub const WORDS_BEFORE_ALL_SINGLE_CHARS: usize = 30;
+
+/// 有整词时拆开音节的读法排在首音节的几个单字之后（一页）。
+pub const SINGLE_CHARS_BEFORE_SPLIT: usize = 9;
+
+/// 有整词时拆开音节的读法在首音节其余单字之前至多留几条，其余排到全部单字之后。拆开的音节按声母通配，
+/// `nihao` 读成 `ni h… ao` 能捞出 你会 你回 霓虹 几十条读音对不上的词，不限量就把单字挤到几页之后（#854）；
+/// 留下的只给读音与敲的只差一个字母的（`nishui` 想打 你说、`duizhao` 想打 对着），当敲错音的兜底。
+pub const SPLIT_READINGS_BEFORE_SINGLES: usize = 3;
+
+/// 一串键能整段读出的用户词（自造词、接受过的云端词）至多这么多个当作在这串键下选过，不占
+/// [`WORDS_BEFORE_SINGLE_CHARS`] 的名额、排在没选过的词前面（按用户选过的次数挑）；其余的照常排。
+/// 简拼（`ss`）能对上十几个自造词，全提上来又会把单字挤到几页之后。
+pub const USER_WORDS_BEFORE_SINGLES: usize = 5;
+
+/// 模糊音命中的单字排在原样读音的头几个单字之后（一页）。模糊音只扣 ln 2，单字之间词频差得远，
+/// 光靠扣分 `zi` 开 z-zh 首选会是 只 而不是 子；不排在这里则沉到原样读音的几百个生僻字之后。
+pub const SINGLE_CHARS_BEFORE_FUZZY: usize = 9;
 
 /// 用户选择次数换算成得分加成，词级排序与整句路径共用，见 [`WEIGHT_BONUS`]。
 pub fn weight_bonus(count: u32) -> f64 {
@@ -132,287 +174,131 @@ pub fn rank(
     );
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use qingjian_dictionary::Match;
-
-    fn hit<'a>(text: &'a str, pinyin: &'a str, frequency: u32, exact: bool) -> Match<'a> {
-        Match {
-            text,
-            pinyin,
-            frequency,
-            reading_total: 0,
-            tones: Default::default(),
-            secondary: false,
-            exact,
+/// 模糊音命中的单字等原样读音的头 [`SINGLE_CHARS_BEFORE_FUZZY`] 个单字之后再出，其余顺序不变；选过的（`chosen`）不等。
+fn defer_altered_chars(items: &mut Vec<Scored<'_>>, chosen: impl Fn(&Scored<'_>) -> bool) {
+    let mut typed_chars = 0;
+    let mut waiting = Vec::new();
+    for item in std::mem::take(items) {
+        let single = item.hit.text.chars().count() == 1;
+        if typed_chars < SINGLE_CHARS_BEFORE_FUZZY && single && item.altered() && !chosen(&item) {
+            waiting.push(item);
+            continue;
+        }
+        items.push(item);
+        if single && !item.altered() {
+            typed_chars += 1;
+            if typed_chars == SINGLE_CHARS_BEFORE_FUZZY {
+                items.append(&mut waiting);
+            }
         }
     }
-
-    #[test]
-    fn exact_beats_frequency_and_weight_beats_static_frequency() {
-        let mut items = vec![
-            Scored {
-                hit: hit("开发者", "kai fa zhe", 99999, false),
-                full_last: true,
-                coverage: 5,
-                abbreviated: 0,
-                weight: 0,
-                penalty: 0.0,
-                tone_cost: 0,
-            },
-            Scored {
-                hit: hit("开放", "kai fang", 20000, true),
-                full_last: false,
-                coverage: 5,
-                abbreviated: 0,
-                weight: 5,
-                penalty: 0.0,
-                tone_cost: 0,
-            },
-            Scored {
-                hit: hit("开发", "kai fa", 9000, true),
-                full_last: true,
-                coverage: 5,
-                abbreviated: 0,
-                weight: 0,
-                penalty: 0.0,
-                tone_cost: 0,
-            },
-        ];
-        rank(&mut items, usize::MAX, |_| (0.into(), 0.0));
-        let texts: Vec<&str> = items.iter().map(|s| s.hit.text).collect();
-        assert_eq!(texts, ["开发", "开放", "开发者"]);
-    }
-
-    #[test]
-    fn context_score_orders_within_the_same_structure() {
-        let mut items = vec![
-            Scored {
-                hit: hit("把", "ba", 3_000_000, true),
-                full_last: true,
-                coverage: 2,
-                abbreviated: 0,
-                weight: 0,
-                penalty: 0.0,
-                tone_cost: 0,
-            },
-            Scored {
-                hit: hit("吧", "ba", 2_000_000, true),
-                full_last: true,
-                coverage: 2,
-                abbreviated: 0,
-                weight: 0,
-                penalty: 0.0,
-                tone_cost: 0,
-            },
-        ];
-        // 上下文说 吧 更像：词频高的 把 让位
-        let by_context = |s: &Scored<'_>| (0.into(), if s.hit.text == "吧" { -1.0 } else { -6.0 });
-        rank(&mut items, usize::MAX, by_context);
-        let texts: Vec<&str> = items.iter().map(|s| s.hit.text).collect();
-        assert_eq!(texts, ["吧", "把"]);
-        // 同一输入串下选过的压过上下文
-        rank(&mut items, usize::MAX, |s| {
-            (
-                u32::from(s.hit.text == "把").into(),
-                if s.hit.text == "吧" { -1.0 } else { -6.0 },
-            )
-        });
-        assert_eq!(items[0].hit.text, "把");
-        // 同分时用户选过的、非模糊音的靠前
-        for item in &mut items {
-            item.weight = u32::from(item.hit.text == "把") * 3;
-        }
-        rank(&mut items, usize::MAX, |_| (0.into(), -2.0));
-        assert_eq!(items[0].hit.text, "把");
-        for item in &mut items {
-            item.weight = 3;
-            item.penalty = if item.hit.text == "把" {
-                FUZZY_PENALTY
-            } else {
-                0.0
-            };
-        }
-        rank(&mut items, usize::MAX, |_| (0.into(), -2.0));
-        assert_eq!(items[0].hit.text, "吧");
-    }
-
-    /// 选择次数不少于最高者一半的词都进入竞争，由上下文决定；只有明显落后（不到一半）的才排在圈外。
-    fn rank_homophones(counts: (u32, u32), context_prefers: &str) -> String {
-        let make = |text, frequency| Scored {
-            hit: hit(text, "ba", frequency, true),
-            full_last: true,
-            coverage: 2,
-            abbreviated: 0,
-            weight: 0,
-            penalty: 0.0,
-            tone_cost: 0,
-        };
-        let mut items = vec![make("把", 3_000_000), make("吧", 2_000_000)];
-        rank(&mut items, usize::MAX, |s| {
-            (
-                if s.hit.text == "把" {
-                    counts.0.into()
-                } else {
-                    counts.1.into()
-                },
-                if s.hit.text == context_prefers {
-                    -1.0
-                } else {
-                    -6.0
-                },
-            )
-        });
-        items[0].hit.text.to_owned()
-    }
-
-    #[test]
-    fn comparable_choice_counts_let_context_decide() {
-        // ba：把 121 次 / 吧 84 次，差不多，上下文决定（「好」后面出 吧、「帮我」后面出 把）
-        assert_eq!(rank_homophones((121, 84), "吧"), "吧");
-        assert_eq!(rank_homophones((121, 84), "把"), "把");
-        // 比 10 次对 笔 16 次也算差不多
-        assert_eq!(rank_homophones((16, 10), "吧"), "吧");
-    }
-
-    #[test]
-    fn contention_has_no_count_cliff() {
-        // 不管绝对次数落在哪：127 对 94（比例 1.35）与 15 对 11 一样交给上下文，不会因为跨过 2 的幂次就变成硬优先
-        for counts in [
-            (127, 94),
-            (128, 94),
-            (255, 200),
-            (15, 11),
-            (16, 11),
-            (63, 40),
-            (64, 40),
-        ] {
-            assert_eq!(rank_homophones(counts, "吧"), "吧", "{counts:?}");
-        }
-    }
-
-    #[test]
-    fn clearly_lagging_candidates_stay_behind() {
-        // 次数悬殊（5 对 0、10 对 4）：新学的词仍然一次就能上位，上下文翻不了盘
-        assert_eq!(rank_homophones((5, 0), "吧"), "把");
-        assert_eq!(rank_homophones((10, 4), "吧"), "把");
-        // 恰好一半（10 对 5）仍在圈内
-        assert_eq!(rank_homophones((10, 5), "吧"), "吧");
-    }
-
-    /// 吧 的长期次数 `counts.1`、有效次数（算上最近连着选的份额）`boosted`；把 没有短期权重。
-    fn rank_with_recent_boost(counts: (u32, u32), boosted: u32, context_prefers: &str) -> String {
-        let make = |text, frequency| Scored {
-            hit: hit(text, "ba", frequency, true),
-            full_last: true,
-            coverage: 2,
-            abbreviated: 0,
-            weight: 0,
-            penalty: 0.0,
-            tone_cost: 0,
-        };
-        let mut items = vec![make("把", 3_000_000), make("吧", 2_000_000)];
-        rank(&mut items, usize::MAX, |s| {
-            (
-                if s.hit.text == "把" {
-                    counts.0.into()
-                } else {
-                    ChoiceWeight {
-                        count: counts.1,
-                        boosted,
-                    }
-                },
-                if s.hit.text == context_prefers {
-                    -1.0
-                } else {
-                    -6.0
-                },
-            )
-        });
-        items[0].hit.text.to_owned()
-    }
-
-    #[test]
-    fn recent_weight_never_pushes_a_contender_out_of_the_circle() {
-        // ba：把 154 / 吧 161，吧 最近连着选了很多次，有效次数 461：圈以长期次数 161 为基准，把 仍在圈内，
-        // 「帮我」后面上下文说 把 就是 把
-        assert_eq!(rank_with_recent_boost((154, 161), 461, "把"), "把");
-        assert_eq!(rank_with_recent_boost((154, 161), 461, "吧"), "吧");
-    }
-
-    #[test]
-    fn recent_weight_lets_a_lagging_word_into_the_circle() {
-        // 又 / 有：长期 39 对 150，圈外；最近连着选 又，有效次数 139 进圈，由上下文决定（不再被硬压在后面）
-        assert_eq!(rank_with_recent_boost((150, 39), 39, "吧"), "把");
-        assert_eq!(rank_with_recent_boost((150, 39), 139, "吧"), "吧");
-    }
-
-    #[test]
-    fn one_selection_beats_never_chosen() {
-        assert_eq!(rank_homophones((0, 1), "把"), "吧");
-        // 一次对两次也在圈内（1 × 2 >= 2），交给上下文
-        assert_eq!(rank_homophones((2, 1), "吧"), "吧");
-    }
-
-    #[test]
-    fn fewer_abbreviated_syllables_win_at_equal_coverage() {
-        let mut items = vec![
-            Scored {
-                hit: hit("开放啊", "kai fang a", 132, true),
-                full_last: true,
-                coverage: 5,
-                abbreviated: 1,
-                weight: 0,
-                penalty: 0.0,
-                tone_cost: 0,
-            },
-            Scored {
-                hit: hit("开放", "kai fang", 500_000, true),
-                full_last: false,
-                coverage: 5,
-                abbreviated: 0,
-                weight: 0,
-                penalty: 0.0,
-                tone_cost: 0,
-            },
-        ];
-        rank(&mut items, usize::MAX, |_| (0.into(), 0.0));
-        assert_eq!(items[0].hit.text, "开放");
-    }
-
-    #[test]
-    fn weight_bonus_is_logarithmic_and_capped() {
-        assert_eq!(weight_bonus(0), 0.0);
-        assert!(weight_bonus(1) < weight_bonus(10));
-        assert_eq!(weight_bonus(WEIGHT_CAP), weight_bonus(WEIGHT_CAP * 50));
-        assert!(weight_bonus(u32::MAX) < 1.6);
-    }
-
-    #[test]
-    fn deduplicates_by_text_keeping_best() {
-        let mut items = vec![
-            Scored {
-                hit: hit("西安", "xi an", 4000, false),
-                full_last: true,
-                coverage: 4,
-                abbreviated: 0,
-                weight: 0,
-                penalty: 0.0,
-                tone_cost: 0,
-            },
-            Scored {
-                hit: hit("西安", "xi an", 4000, true),
-                full_last: true,
-                coverage: 4,
-                abbreviated: 0,
-                weight: 0,
-                penalty: 0.0,
-                tone_cost: 0,
-            },
-        ];
-        rank(&mut items, usize::MAX, |_| (0.into(), 0.0));
-        assert_eq!(items.len(), 1);
-        assert!(items[0].hit.exact);
-    }
+    items.append(&mut waiting);
 }
+
+/// 排好序之后按类别重排一次，各类内部保持 [`rank`] 的顺序。输入不止一个音节时：
+/// 1. 词，至多 [`WORDS_BEFORE_SINGLE_CHARS`] 个：先是盖住整段、读音就是敲的那几个音节的词（主词库的在前），再是至多
+///    [`COMPLETIONS_BEFORE_PREFIXES`] 条猜测（比敲的多出音节的长词 `shishan` → 时尚潮流、把打完的末音节读成更长音节的词：
+///    `shan` 读成 `shang` 的 事上；只在 `clean`，即输入有一种全是完整音节的切法时算猜测，末音节还没打完时 `jixub`
+///    补全正是用户要往下打的，算作整词），最后是只盖住开头一段的主词库前缀词；
+/// 2. 首音节单字的头 [`SINGLE_CHARS_BEFORE_SPLIT`] 个；
+/// 3. 其余盖住整段的词（`xinjin` 的 新进 这类排在第 7 个以后的，不沉到几百个生僻单字后面）；
+/// 4. 拆开音节的读法里读音与敲的只差一个字母的（`near_typed`），至多 [`SPLIT_READINGS_BEFORE_SINGLES`] 条，其余排在第 5 类全部之后——只在有词的读音正好是敲的音节时这样放；一个都没有时（`wodei` 的 我的、`cankai` 的 参考、`mingtia` 的 明天）
+///    它们多半是手误或没打完，正是用户要的，按词算；
+/// 5. 其余的词（连同第 1 类至多 [`WORDS_BEFORE_ALL_SINGLE_CHARS`] 个）、其余首音节单字、再多的词、其余猜测、补充词库的前缀词。
+///
+/// `whole` 是整段输入的字母数；`complete` 是其中完整音节的字母数（末尾没打完的音节不算：`woganj` 是 5），盖住它的词（我敢）
+/// 也算整词；`first` 是最好那种切法首音节的字母数（`daoshih` 是 `dao` 的 3，不是简拼 `d` 的 1）。
+/// 这个输入串下选过的词（`chosen`）留在第 1 类里 [`rank`] 给的位置，不算进名额，也不被挤到单字后面；
+/// 多音节输入下首音节单字始终留在第 2 类（`singles` 内已按学习顺序排在前面），不混进词与前缀词之间。
+/// 输入只有一个音节时单字就是整词，顺序与 [`rank`] 一样，只把多出来的猜测排到后面、模糊音命中的单字排到原样读音的
+/// 头 [`SINGLE_CHARS_BEFORE_FUZZY`] 个单字之后（多个音节时模糊音命中的词照得分排，`lihao` 开 n-l 首选仍是 你好）。
+pub fn arrange(
+    items: &mut Vec<Scored<'_>>,
+    whole: usize,
+    complete: usize,
+    first: usize,
+    clean: bool,
+    chosen: impl Fn(&Scored<'_>) -> bool,
+    near_typed: impl Fn(&Scored<'_>) -> bool,
+) {
+    let worded = items
+        .iter()
+        .any(|item| !item.split && item.coverage >= whole);
+    let several = whole > first;
+    if !several {
+        defer_altered_chars(items, &chosen);
+    }
+    let single =
+        |item: &Scored<'_>| several && item.coverage == first && item.hit.text.chars().count() == 1;
+    // 选过的词（第二项为真）照 `rank` 的位置留在整词里：不提到最前面，也不被名额挤到单字后面；
+    // 多音节输入的首音节单字始终归 `singles`，避免曾选过的单字插到前缀词之前（1 拿 2 那就只能 3 哪）
+    let mut words = Vec::with_capacity(items.len());
+    let mut guesses = Vec::new();
+    let mut prefixes = Vec::new();
+    let mut singles = Vec::new();
+    let mut split = Vec::new();
+    for item in items.drain(..) {
+        if single(&item) {
+            singles.push(item);
+        } else if chosen(&item) {
+            words.push((item, true));
+        } else if item.split && worded {
+            split.push(item);
+        } else if item.coverage < whole && item.coverage < complete {
+            prefixes.push((item, false));
+        } else if item.coverage < whole {
+            words.push((item, false));
+        } else if clean && (!item.hit.exact || !item.full_last) {
+            guesses.push((item, false));
+        } else {
+            words.push((item, false));
+        }
+    }
+    let late = guesses.split_off(guesses.len().min(COMPLETIONS_BEFORE_PREFIXES));
+    // 补充词库：盖住整段的（rizhi 的 日职、日制）跟在主词库的整词后面照样占名额，前缀词多半凑不成话（你邮、泥涌），排最后
+    let movable = |(item, kept): &(Scored<'_>, bool)| several && !kept && item.hit.secondary;
+    let (whole_secondary, mut words): (Vec<_>, Vec<_>) = words.into_iter().partition(movable);
+    let (secondary, prefixes): (Vec<_>, Vec<_>) = prefixes.into_iter().partition(movable);
+    words.extend(whole_secondary);
+    words.extend(guesses);
+    words.extend(prefixes);
+    let mut budget = if several {
+        WORDS_BEFORE_SINGLE_CHARS
+    } else {
+        usize::MAX
+    };
+    let (front, rest): (Vec<_>, Vec<_>) = words.into_iter().partition(|(_, kept)| {
+        if *kept {
+            return true;
+        }
+        let fits = budget > 0;
+        budget = budget.saturating_sub(1);
+        fits
+    });
+    let (rest_whole, rest): (Vec<_>, Vec<_>) = rest
+        .into_iter()
+        .partition(|(item, _)| item.coverage >= complete);
+    let more_singles = singles.split_off(singles.len().min(SINGLE_CHARS_BEFORE_SPLIT));
+    let (mut split, far_split): (Vec<_>, Vec<_>) = split.into_iter().partition(&near_typed);
+    let more_split = split.split_off(split.len().min(SPLIT_READINGS_BEFORE_SINGLES));
+    let room = WORDS_BEFORE_ALL_SINGLE_CHARS.saturating_sub(front.len());
+    let mut later: Vec<Scored<'_>> = rest_whole
+        .into_iter()
+        .map(|(item, _)| item)
+        .chain(split)
+        .chain(rest.into_iter().map(|(item, _)| item))
+        .collect();
+    let overflow = later.split_off(later.len().min(room));
+    items.extend(front.into_iter().map(|(item, _)| item));
+    items.extend(singles);
+    items.extend(later);
+    items.extend(more_singles);
+    items.extend(overflow);
+    items.extend(late.into_iter().map(|(item, _)| item));
+    items.extend(secondary.into_iter().map(|(item, _)| item));
+    items.extend(more_split);
+    items.extend(far_split);
+}
+
+#[cfg(test)]
+mod tests;

@@ -21,8 +21,14 @@ pub struct RenderSettings {
     /// 候选字、译文字号（`[general] candidate_font_size` / `annotation_font_size`），盖过主题。
     pub font_sizes: (FontSize, FontSize),
 
+    /// 候选字字重（`[general] candidate_font_weight`，已取整到 100–900），盖过主题；`None` 用主题的。
+    pub candidate_weight: Option<u16>,
+
     /// 过渡动画（`[general] animations`）。
     pub animations: bool,
+
+    /// 竖排窗口在光标上方时倒着排（`[general] vertical_reverse_above`）。
+    pub reverse_above: bool,
 
     /// 用户主题目录的戳（`ThemeLibrary::stamp`）：主题文件改了它就变，UI 线程据此重读主题。
     pub themes_stamp: u64,
@@ -47,12 +53,20 @@ pub trait CandidateSink: Send {
     /// 在候选窗口上弹右键菜单，点中的项经工人通道回给 Router。
     fn show_menu(&self, _menu: CandidateMenu) {}
 
+    /// 弹出系统原生译文编辑框，确认后的文本经 [`CandidateMouse::TranslationEdited`] 回来。
+    fn edit_translation(&self, _offset: usize, _current: String) {}
+
     /// 收起还弹着的右键菜单（敲了键、候选窗收起）。
     fn close_menu(&self) {}
+
+    /// 候选窗口当前是不是在光标上方倒着排（1 号在最底，9 号在最顶）。
+    fn reversed(&self) -> bool {
+        false
+    }
 }
 
 /// 候选窗口上的鼠标操作（UI 线程经工人通道送给 Router）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CandidateMouse {
     /// 左键点中候选或译词。
     Click(HitTarget),
@@ -62,6 +76,11 @@ pub enum CandidateMouse {
 
     /// 右键菜单里点中了编号 `id` 的项。
     MenuPick { offset: usize, id: u32 },
+
+    /// 原生编辑框确认了新的候选文本。
+    TranslationEdited { offset: usize, text: String },
+    /// 滚轮翻页：正数往后翻（点翻页箭头走 `Click(HitTarget::Page)`）。
+    Page(isize),
 }
 
 /// 右键候选弹的菜单。

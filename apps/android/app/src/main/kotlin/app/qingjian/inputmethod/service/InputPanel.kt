@@ -15,10 +15,12 @@ import app.qingjian.inputmethod.core.frame.Candidate
 import app.qingjian.inputmethod.keyboard.BottomActionsView
 import app.qingjian.inputmethod.keyboard.KeyboardView
 import app.qingjian.inputmethod.panel.CatalogPanel
+import app.qingjian.inputmethod.panel.EditPanel
 import app.qingjian.inputmethod.panel.FunctionPanel
 import app.qingjian.inputmethod.panel.KeyboardPickerPanel
 import app.qingjian.inputmethod.panel.PanelActions
 import app.qingjian.inputmethod.panel.PanelKind
+import app.qingjian.inputmethod.panel.ToolbarPanel
 import app.qingjian.inputmethod.panel.VoicePanel
 import app.qingjian.inputmethod.panel.clipboard.ClipboardPanel
 import app.qingjian.inputmethod.panel.clipboard.PiecesPanel
@@ -28,21 +30,24 @@ import app.qingjian.inputmethod.settings.Settings
 import app.qingjian.inputmethod.theme.Palette
 
 /**
- * 输入法的整块视图：候选条 + 键盘，全面屏适配开着时底下再接一条操作条，关着只让出导航栏的高度。
+ * 输入法的整块视图：候选条 + 键盘，全面屏适配开着且角上放了键时底下再接一条操作条，否则只让出导航栏的高度（游戏键盘里两样都不要）。
  * 面板（[PanelKind]）盖在候选条与键盘那一整块上，高度跟键盘走；底下的键盘留着占位，关面板就露出来。
  */
 class InputPanel(
     private val context: Context,
-    private val settings: Settings,
+    val settings: Settings,
     barListener: CandidateBarView.Listener,
     stripSource: StripSource,
     keyboardListener: KeyboardView.Listener,
     private val actions: PanelActions,
     onBottomAction: (BottomAction) -> Unit,
+    /** 游戏键盘里浮着用（[GameFrame]）：不接底下的操作条，也不让导航栏。 */
+    private val floating: Boolean = false,
 ) {
-    private val palette = Palette.of(settings.theme, settings.appearance.dark(context))
+    // 游戏键盘一律深色：浮在游戏画面上，浅色太扎眼
+    private val palette = Palette.of(settings.theme, floating || settings.appearance.dark(context))
 
-    val bar = CandidateBarView(context, palette, settings.textSize.scale, stripSource, barListener)
+    val bar = CandidateBarView(context, palette, settings.textSize.scale, stripSource, settings.toolbar, barListener)
     val keyboard = KeyboardView(context, palette, settings, keyboardListener)
 
     /** 开着的面板；null 是键盘。 */
@@ -66,14 +71,20 @@ class InputPanel(
         addView(main)
     }
 
+    /** 建视图时量到的导航栏高度；用户换导航方式（手势 ↔ 三键）后会过时，见 [stale]。 */
+    private val bottomInset = navigationBarHeight(context)
+
     private val root = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         setBackgroundColor(palette.board)
         clipChildren = false
         clipToPadding = false
         addView(stack)
-        val inset = navigationBarHeight(context)
-        if (settings.fullscreenAdapt) {
+        val inset = bottomInset
+        if (floating) return@apply
+        // 两个角都不放键时不要那条操作条，只让出导航栏，不留一截空白（#889）
+        val corners = settings.bottomLeft != BottomAction.NONE || settings.bottomRight != BottomAction.NONE
+        if (settings.fullscreenAdapt && corners) {
             addView(BottomActionsView(context, palette, inset, settings.bottomLeft, settings.bottomRight, onBottomAction))
         } else {
             setPadding(0, 0, 0, inset)
@@ -87,10 +98,15 @@ class InputPanel(
         val panel = when (kind) {
             PanelKind.FUNCTIONS -> FunctionPanel(context, palette, actions, header, settings)
             PanelKind.KEYBOARDS -> KeyboardPickerPanel(context, palette, actions, header, settings.layout)
-            PanelKind.SYMBOLS, PanelKind.EMOJI -> CatalogPanel(context, palette, actions, header, kind)
+            PanelKind.TOOLBAR -> ToolbarPanel(context, palette, actions, header, settings.toolbar)
+            PanelKind.SYMBOLS, PanelKind.EMOJI -> CatalogPanel(
+                context, palette, actions, header, kind,
+                leftThumb = settings.arrangement == Settings.Arrangement.LEFT_THUMB,
+            )
             PanelKind.CANDIDATES -> CandidateGrid(context, palette, actions, header, settings.textSize.scale)
             PanelKind.CLIPBOARD, PanelKind.PHRASES -> ClipboardPanel(context, palette, actions, header, phrasesFirst = kind == PanelKind.PHRASES)
             PanelKind.PIECES -> PiecesPanel(context, palette, actions, header, text)
+            PanelKind.EDIT -> EditPanel(context, palette, actions, header)
             // 语音面板带着回调，由 [openVoice] 盖上
             PanelKind.VOICE -> return
         }
@@ -108,7 +124,16 @@ class InputPanel(
         main.visibility = View.INVISIBLE
         panelView = panel
         openPanel = kind
+        overlay?.bringToFront()
     }
+
+    /** 一直盖在最上面的一层（同步的边缘光）。放进 [stack] 而不是在外面再包一层：输入法的视图外面多包一层，键盘就贴到屏幕顶上去了。 */
+    fun addOverlay(view: View) {
+        overlay = view
+        stack.addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+    }
+
+    private var overlay: View? = null
 
     val view: View get() = root
 
@@ -123,9 +148,14 @@ class InputPanel(
         if (openPanel == PanelKind.CLIPBOARD) open(PanelKind.CLIPBOARD)
     }
 
+    /** 编辑板开着时重画（输入框里选中的字变了，复制、剪切跟着亮或灰）。 */
+    fun refreshEdit() {
+        if (openPanel == PanelKind.EDIT) panelView?.invalidate()
+    }
+
     /** 候选展开开着时换上这一帧的拼音与候选。 */
-    fun showCandidates(preedit: String, candidates: List<Candidate>) {
-        (panelView as? CandidateGrid)?.show(preedit, candidates)
+    fun showCandidates(preedit: String, candidates: List<Candidate>, singleChars: Boolean) {
+        (panelView as? CandidateGrid)?.show(preedit, candidates, singleChars)
     }
 
     /** 回到键盘；没开面板时什么都不做。 */
@@ -147,6 +177,12 @@ class InputPanel(
             setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), main.measuredHeight)
         }
     }
+
+    /**
+     * 导航栏高度变了（换了手势 / 三键导航）：输入法进程不一定重建视图，留着旧的底边，三键的导航栏会盖住最下一排键。
+     * 服务每次弹键盘时问一次，变了就重建。
+     */
+    fun stale(): Boolean = navigationBarHeight(context) != bottomInset
 
     /** 系统导航栏 / 手势条的高度。输入法窗口自己收不到这份 inset，从窗口度量里取。 */
     private fun navigationBarHeight(context: Context): Int {

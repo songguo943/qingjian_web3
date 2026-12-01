@@ -1,28 +1,41 @@
 //! 指针事件：移动更新悬停，按下捕获并给焦点，抬起时还在捕获的元素上就算一次点击；能拖动的元素按下与按住移动时都收到位置。
 
 use super::Interaction;
-use crate::ui::Response;
+use crate::ui::{Response, WindowRegion};
 
 impl<M: Clone> Interaction<M> {
     pub(super) fn pointer_moved(&mut self, pointer: Option<(f32, f32)>) -> Response<M> {
         self.pointer = pointer;
         let mut response = Response::new();
         response.changed = self.rehover();
+        response.changed |= self.drag_scrollbar();
         self.drag(&mut response);
         response
     }
 
     pub(super) fn pointer_down(&mut self) -> Response<M> {
         let mut response = Response::new();
+        // 焦点不动：拖滚动条时搜索框还接着能打字
+        if self.press_scrollbar() {
+            response.changed = true;
+            return response;
+        }
         let path: Vec<usize> = match self.hovered.first() {
             Some(&key) => self.chain(self.index.get(&key).copied()).collect(),
             None => Vec::new(),
         };
-        // 最近的带点击消息的元素捕获指针；它被禁用就谁都不捕获，不往上漏给外层
+        // 最近的带点击消息、拖动或窗口按钮的元素捕获指针；它被禁用就谁都不捕获，不往上漏给外层
         self.pressed = path
             .iter()
             .map(|&position| &self.elements[position])
-            .find(|element| element.interact.click.is_some() || element.interact.drag.is_some())
+            .find(|element| {
+                element.interact.click.is_some()
+                    || element.interact.drag.is_some()
+                    || element
+                        .interact
+                        .window_region
+                        .is_some_and(WindowRegion::is_button)
+            })
             .filter(|element| !element.interact.disabled)
             .map(|element| element.key);
         let focused = path
@@ -51,6 +64,25 @@ impl<M: Clone> Interaction<M> {
         {
             response.messages.push(message);
         }
+        response
+    }
+
+    pub(super) fn secondary_down(&mut self) -> Response<M> {
+        let mut response = Response::new();
+        let Some(pointer) = self.pointer else {
+            return response;
+        };
+        let start = self
+            .hovered
+            .first()
+            .and_then(|key| self.index.get(key).copied());
+        let message = self
+            .chain(start)
+            .map(|position| &self.elements[position].interact)
+            .filter(|interact| !interact.disabled)
+            .find_map(|interact| interact.secondary.as_ref())
+            .map(|handler| handler(pointer));
+        response.messages.extend(message);
         response
     }
 

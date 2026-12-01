@@ -1,7 +1,7 @@
 {
   "extends": "qingjian",
   "schema": 1,
-  "meta": { "id": "dafeiyu", "name": "大肥鱼", "author": "青简", "license": "GPL-3.0-or-later AND LicenseRef-Character", "appearance": "light" },
+  "meta": { "id": "dafeiyu", "name": "大肥鱼", "author": "青简", "license": "GPL-3.0-or-later AND CC-BY-NC-SA-4.0", "appearance": "light" },
 
   "variables": {
     "text": "#11275e",
@@ -10,6 +10,7 @@
     "fresh": "#2f7fd8",
     "faint": "#9db3cf",
     "cloud": "#3a98f4",
+    "diff": "#e8590c",
     "ink": "#11275e",
     "outline": "#3a98f4",
     "ring": "#b3e0ff",
@@ -92,8 +93,8 @@
     "whale-word": {
       "type": "frame", "children": [
         { "type": "icon", "icon": "cloud", "when": "cloud", "size": 14, "height": 24, "color": "@cloud", "margin": [0, 4, 0, 0] },
-        { "type": "text", "bind": "text", "when": "cloud", "font": "candidate", "color": "@cloud" },
-        { "type": "text", "bind": "text", "when": "!cloud", "font": "candidate", "color": "@text" },
+        { "type": "text", "bind": "text", "when": "cloud", "font": "candidate", "color": "@cloud", "diff": "@diff" },
+        { "type": "text", "bind": "text", "when": "!cloud", "font": "candidate", "color": "@text", "diff": "@diff" },
         { "type": "text", "bind": "code", "when": "code", "font": "annotation", "color": "@gloss", "margin": [7, 0, 0, 3] }
       ]
     },
@@ -125,17 +126,24 @@
     },
 
 
+    "whale-page-previous": { "type": "icon", "icon": "chevron-left", "size": 9, "height": 14, "color": "@gloss", "action": "previous_page" },
+    "whale-page-next": { "type": "icon", "icon": "chevron-right", "size": 9, "height": 14, "color": "@gloss", "action": "next_page" },
+
     "whale-pager": {
       "type": "frame", "when": "page", "margin": [0, 0, 0, "auto"], "align_self": "center", "gap": 4,
       "children": [
-        { "type": "frame", "width": 24, "height": 24, "padding": 5, "radius": 12, "fill": "#ffffff", "border": { "width": 1, "color": "@button" }, "effects": [{ "type": "drop-shadow", "y": 1, "blur": 2, "color": "#3a98f430" }], "children": [
-          { "type": "frame", "width": 14, "height": 14, "fill": { "image": "images/chevron-left.svg" } }
-        ] },
-        { "type": "frame", "width": 24, "height": 24, "padding": 5, "radius": 12, "fill": "#ffffff", "border": { "width": 1, "color": "@button" }, "effects": [{ "type": "drop-shadow", "y": 1, "blur": 2, "color": "#3a98f430" }], "children": [
-          { "type": "frame", "width": 14, "height": 14, "fill": { "image": "images/chevron-right.svg" } }
-        ] }
+        { "type": "use", "component": "whale-pager-previous", "when": "page.previous" },
+        { "type": "use", "component": "whale-pager-previous", "when": "!page.previous", "opacity": 0.4 },
+        { "type": "use", "component": "whale-pager-next", "when": "page.next" },
+        { "type": "use", "component": "whale-pager-next", "when": "!page.next", "opacity": 0.4 }
       ]
     },
+    "whale-pager-previous": { "type": "frame", "width": 24, "height": 24, "padding": 5, "radius": 12, "fill": "#ffffff", "border": { "width": 1, "color": "@button" }, "effects": [{ "type": "drop-shadow", "y": 1, "blur": 2, "color": "#3a98f430" }], "action": "previous_page", "children": [
+      { "type": "frame", "width": 14, "height": 14, "fill": { "image": "images/chevron-left.svg" } }
+    ] },
+    "whale-pager-next": { "type": "frame", "width": 24, "height": 24, "padding": 5, "radius": 12, "fill": "#ffffff", "border": { "width": 1, "color": "@button" }, "effects": [{ "type": "drop-shadow", "y": 1, "blur": 2, "color": "#3a98f430" }], "action": "next_page", "children": [
+      { "type": "frame", "width": 14, "height": 14, "fill": { "image": "images/chevron-right.svg" } }
+    ] },
 
     "whale-speech": {
       "type": "frame", "width": 84, "height": 63, "fill": { "image": "images/speech-bubble.svg" },
@@ -244,7 +252,13 @@
         { "type": "frame", "when": "candidates", "direction": "column", "align_self": "stretch", "gap": 2, "children": [
           { "type": "repeat", "bind": "candidates", "component": "whale-row" }
         ] },
-        { "type": "text", "bind": "page", "font": "annotation", "color": "@gloss", "align_self": "end", "margin": [4, 6, 0, 0] },
+        { "type": "frame", "when": "page", "gap": 3, "align_self": "end", "margin": [4, 6, 0, 0], "children": [
+          { "type": "use", "component": "whale-page-previous", "when": "page.previous" },
+          { "type": "use", "component": "whale-page-previous", "when": "!page.previous", "opacity": 0.4 },
+          { "type": "text", "bind": "page", "font": "annotation", "color": "@gloss" },
+          { "type": "use", "component": "whale-page-next", "when": "page.next" },
+          { "type": "use", "component": "whale-page-next", "when": "!page.next", "opacity": 0.4 }
+        ] },
 
         { "type": "frame", "position": "absolute", "inset": [18, -115, "auto", "auto"], "width": 120, "height": 228,
           "fill": { "image": "images/girl-side.png", "scale": 2 } },

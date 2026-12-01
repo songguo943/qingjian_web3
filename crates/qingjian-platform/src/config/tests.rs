@@ -21,6 +21,35 @@ fn partial_file_keeps_other_defaults() {
     assert_eq!(config.predict.min_interval_ms, 3000);
 }
 
+/// 含章·知微下线后，老配置里的 `name = "zhiwei"` 按通变读，不让整个配置读失败。
+#[test]
+fn retired_zhiwei_model_reads_as_tongbian() {
+    let config: Config = toml::from_str("[model]\nenabled = true\nname = \"zhiwei\"\n").unwrap();
+    assert!(config.model.enabled);
+    assert_eq!(config.model.name, LocalModel::Tongbian);
+}
+
+/// 设置程序启动时把下线的 `zhiwei` 改写成 `tongbian`，注释与别的键原样留着；已经是现在的取值就不碰文件。
+#[test]
+fn retired_zhiwei_is_rewritten_to_tongbian() {
+    let path = std::env::temp_dir().join("qingjian-config-retired-zhiwei-test.toml");
+    std::fs::write(
+        &path,
+        "[model]\n# 我的注释\nenabled = true\nname = \"zhiwei\"\n",
+    )
+    .unwrap();
+    assert!(Config::rewrite_retired_values(&path).unwrap());
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("# 我的注释"));
+    assert!(text.contains("name = \"tongbian\""));
+    assert!(text.contains("enabled = true"));
+    assert!(!Config::rewrite_retired_values(&path).unwrap());
+    std::fs::remove_file(&path).unwrap();
+    let missing = std::env::temp_dir().join("qingjian-config-retired-missing-test.toml");
+    assert!(!Config::rewrite_retired_values(&missing).unwrap());
+    assert!(!missing.exists());
+}
+
 #[test]
 fn emoji_reads_counts_and_old_switch() {
     let emoji = |value: &str| {
@@ -87,6 +116,13 @@ fn general_and_shortcut_sections_parse() {
     );
     assert_eq!(config.shortcut.switch_mode, SwitchKeys::default());
     assert!(config.general.english_mode);
+    assert!(config.general.menubar_indicator);
+}
+
+#[test]
+fn menubar_indicator_can_be_disabled() {
+    let config: Config = toml::from_str("[general]\nmenubar_indicator = false\n").unwrap();
+    assert!(!config.general.menubar_indicator);
 }
 
 #[test]
@@ -178,6 +214,8 @@ fn per_scheme_code_rules_go_into_nested_sections() {
     std::fs::write(&path, "[general]\ncode = \"wubi86\"\n").unwrap();
     Config::set_value(&path, "code.wubi86", "top", false).unwrap();
     Config::set_value(&path, "code.wubi86", "auto_commit", true).unwrap();
+    Config::set_value(&path, "code.wubi86", "mixed_auto_commit", true).unwrap();
+    Config::set_value(&path, "code.wubi86", "mixed_top", false).unwrap();
     Config::set_value(&path, "code.huma", "top", true).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("[code.wubi86]") && !text.contains("[code]\n"));
@@ -187,10 +225,45 @@ fn per_scheme_code_rules_go_into_nested_sections() {
         CodeRules {
             auto_commit: Some(true),
             top: Some(false),
+            mixed_auto_commit: Some(true),
+            mixed_top: Some(false),
         }
     );
     assert_eq!(config.code_rules("huma").top, Some(true));
     assert_eq!(config.code_rules("zhengma"), CodeRules::default());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn setters_keep_the_rest_of_an_inline_table_section() {
+    // 手写的配置可以把分节写成行内表，加载时照样认；改其中一个键不能把同节其余的键清掉。
+    let path = std::env::temp_dir().join("qingjian-config-inline-section-test.toml");
+    std::fs::write(
+        &path,
+        "general = { page_size = 7 }\nfuzzy = { z_zh = true, n_l = true }\ncode = { wubi86 = { auto_commit = true } }\n",
+    )
+    .unwrap();
+    Config::set_bool(&path, "fuzzy", "an_ang", true).unwrap();
+    Config::set_value(&path, "general", "appearance", "dark").unwrap();
+    Config::set_value(&path, "code.wubi86", "top", true).unwrap();
+    let config = Config::load(&path).unwrap();
+    assert_eq!(config.general.page_size, 7);
+    assert_eq!(config.general.appearance(), Appearance::Dark);
+    assert!(config.fuzzy.z_zh && config.fuzzy.n_l && config.fuzzy.an_ang);
+    assert_eq!(
+        config.code_rules("wubi86"),
+        CodeRules {
+            auto_commit: Some(true),
+            top: Some(true),
+            ..CodeRules::default()
+        }
+    );
+    // 改过的分节照旧写成标准表。
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("[fuzzy]") && text.contains("[code.wubi86]"),
+        "{text}"
+    );
     let _ = std::fs::remove_file(&path);
 }
 
@@ -265,16 +338,33 @@ fn missing_file_is_default() {
 #[test]
 fn font_sizes_and_animations_parse_and_default() {
     let config: Config = toml::from_str(
-        "[general]\ncandidate_font_size = 20\nannotation_font_size = 13.5\nanimations = false\n",
+        "[general]\ncandidate_font_size = 20\nannotation_font_size = 13.5\nanimations = false\ncandidate_diff_highlight = false\n",
     )
     .unwrap();
     assert_eq!(config.general.candidate_font_size.get(), Some(20.0));
     assert_eq!(config.general.annotation_font_size.get(), Some(13.5));
     assert!(!config.general.animations);
+    assert!(!config.general.candidate_diff_highlight);
     let default = Config::default();
     assert_eq!(default.general.candidate_font_size.get(), None);
     assert!(default.general.animations);
+    assert!(default.general.candidate_diff_highlight);
     assert_eq!(FontSize(-3.0).get(), None);
+}
+
+#[test]
+fn candidate_font_weight_rounds_to_hundreds_and_zero_follows_the_theme() {
+    let weight = |value: u16| {
+        let mut general = Config::default().general;
+        general.candidate_font_weight = value;
+        general.candidate_font_weight()
+    };
+    assert_eq!(weight(0), None);
+    assert_eq!(weight(500), Some(500));
+    assert_eq!(weight(449), Some(400));
+    assert_eq!(weight(880), Some(900));
+    assert_eq!(weight(99), None);
+    assert_eq!(weight(1000), None);
 }
 
 #[test]
@@ -333,4 +423,14 @@ fn adaptive_learning_defaults_to_true_and_parses() {
     assert!(adaptive(""));
     assert!(adaptive("[general]\nadaptive_learning = true\n"));
     assert!(!adaptive("[general]\nadaptive_learning = false\n"));
+}
+
+/// 基础词库开关单独一项：旧配置没写 `base` 时开着，用户词库叫 base 也不影响它。
+#[test]
+fn base_dictionary_switch_is_separate_from_disabled_files() {
+    let config: Config = toml::from_str("[dictionaries]\ndisabled = [\"base\"]\n").unwrap();
+    assert!(config.dictionaries.base);
+    assert!(!config.dictionaries.is_enabled("base"));
+    let config: Config = toml::from_str("[dictionaries]\nbase = false\n").unwrap();
+    assert!(!config.dictionaries.base);
 }

@@ -147,6 +147,49 @@ fn paragraph_wraps_to_the_column_width() {
     assert!(height > line.height * 3.0, "{height}");
 }
 
+/// 多行输入框按框宽折行，设了最多几行时不再往下长。
+#[test]
+fn multiline_field_wraps_to_its_width() {
+    let interaction = Interaction::<Message>::new();
+    let mut text = TextPainter::new(FontLibrary::system("en").unwrap());
+    let theme = WidgetTheme::new(WidgetColors::LIGHT, 1.0);
+    let mut ui = Ui::new(&interaction);
+    let edit = TextEdit::multiline("word ".repeat(40));
+    let grown = TextField::new(&edit)
+        .width(160.0)
+        .rows(1)
+        .build(&mut ui, &theme, "grown", |_| Message::Toggle, None, None)
+        .unwrap();
+    let capped = TextField::new(&edit)
+        .width(160.0)
+        .rows(1)
+        .max_rows(3)
+        .build(&mut ui, &theme, "capped", |_| Message::Toggle, None, None)
+        .unwrap();
+    let root = ui
+        .scene()
+        .node(
+            Style {
+                flex_direction: FlexDirection::Column,
+                align_items: taffy::AlignItems::FLEX_START,
+                ..Style::default()
+            },
+            Visual::Group,
+            &[grown, capped],
+        )
+        .unwrap();
+    let (mut scene, _) = ui.finish();
+    layout(&mut scene, root, &mut text);
+    let line = theme
+        .text(theme.font.size - 1.0, 400, theme.colors.text)
+        .line_height;
+    let (_, _, width, grown) = scene.rect_in(grown, root).unwrap();
+    let (_, _, _, capped) = scene.rect_in(capped, root).unwrap();
+    assert!(width <= 160.5, "{width}");
+    assert!(grown > line * 6.0, "{grown}");
+    assert!(capped < line * 4.0, "{capped}");
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Field {
     Edit(Edit),
@@ -184,6 +227,49 @@ fn field_frame(interaction: &mut Interaction<Field>, text: &mut TextPainter, edi
     let (mut scene, elements) = ui.finish();
     layout(&mut scene, root, text);
     interaction.attach(&scene, root, elements).unwrap();
+}
+
+/// 在输入框里按下的位置：(x 占元素宽度的比例, 元素)。
+fn press_at(interaction: &mut Interaction<Field>, key: Key, fraction: f32) -> Vec<Field> {
+    let (x, y, width, height) = interaction.rect(key).unwrap();
+    interaction.handle(&Event::PointerMoved {
+        x: x + width * fraction,
+        y: y + height / 2.0,
+    });
+    let messages = interaction.handle(&Event::PointerDown).messages;
+    interaction.handle(&Event::PointerUp);
+    messages
+}
+
+/// 点字的左半边光标落在它前面、右半边落在后面；点在文字后面的空白落到末尾。没拿焦点时点也一样。
+#[test]
+fn clicking_text_moves_the_caret() {
+    let mut interaction = Interaction::new();
+    let mut text = TextPainter::new(FontLibrary::system("zh-CN").unwrap());
+    let edit = TextEdit::new("你好 hello");
+    field_frame(&mut interaction, &mut text, &edit);
+    let field = Key::ROOT.child("field");
+    // 「好 」是一个单位（字节 3..7）：左边一点落在 3，右边落在 7
+    assert_eq!(
+        press_at(&mut interaction, field.child(("at", 3_usize)), 0.1),
+        vec![Field::Edit(Edit::Caret(3))]
+    );
+    assert_eq!(
+        press_at(&mut interaction, field.child(("at", 3_usize)), 0.95),
+        vec![Field::Edit(Edit::Caret(7))]
+    );
+    // 「hello」按字符数均分：中间偏右落在 hel|lo
+    assert_eq!(
+        press_at(&mut interaction, field.child(("at", 7_usize)), 0.55),
+        vec![Field::Edit(Edit::Caret(10))]
+    );
+    assert_eq!(
+        press_at(&mut interaction, field.child("view"), 0.99),
+        vec![Field::Edit(Edit::Caret(12))]
+    );
+    let mut edit = edit;
+    edit.apply(&Edit::Caret(4));
+    assert_eq!((edit.caret(), edit.selection()), (3, 3..3));
 }
 
 /// 秘密输入框聚焦时关输入法，普通输入框开着。
@@ -360,6 +446,20 @@ fn rows_claim_the_words_on_their_own_controls() {
 }
 
 #[test]
+fn rows_built_in_a_region_remember_it_and_others_do_not() {
+    let interaction = Interaction::<Message>::new();
+    let theme = WidgetTheme::new(WidgetColors::LIGHT, 1.0);
+    let mut ui = Ui::new(&interaction);
+    let card = Key::ROOT.child("card");
+    SettingRow::new("开关").build(&mut ui, &theme).unwrap();
+    ui.region(card, |ui| SettingRow::new("细项").build(ui, &theme))
+        .unwrap();
+    let found = ui.take_searchables();
+    assert_eq!(found[0].region, None);
+    assert_eq!(found[1].region, Some(card));
+}
+
+#[test]
 fn info_marks_with_a_link_send_it_when_clicked() {
     let mut text = TextPainter::new(FontLibrary::system("en").unwrap());
     let mut interaction = Interaction::<Message>::new();
@@ -486,4 +586,214 @@ fn menu_ignores_clicks_on_disabled_items() {
     let item = |index: usize| Key::ROOT.child("menu").child(index);
     assert!(click(&mut interaction, item(1)).is_empty());
     assert_eq!(click(&mut interaction, item(2)), vec![Message::Pick(2)]);
+}
+
+/// 200 见方的视口里 800 高的内容。
+fn scroller(interaction: &mut Interaction<Message>, text: &mut TextPainter) {
+    use taffy::{Dimension, Size};
+
+    let theme = WidgetTheme::new(WidgetColors::LIGHT, 1.0);
+    let mut ui = Ui::new(interaction);
+    let content = ui
+        .scene()
+        .node(
+            Style {
+                size: Size {
+                    width: Dimension::length(180.0),
+                    height: Dimension::length(800.0),
+                },
+                flex_shrink: 0.0,
+                ..Style::default()
+            },
+            Visual::Group,
+            &[],
+        )
+        .unwrap();
+    let root = crate::ScrollArea::new(Style {
+        size: Size {
+            width: Dimension::length(200.0),
+            height: Dimension::length(200.0),
+        },
+        ..Style::default()
+    })
+    .build(&mut ui, &theme, "list", content)
+    .unwrap();
+    let (mut scene, elements) = ui.finish();
+    scene.layout(root, text).unwrap();
+    interaction.attach(&scene, root, elements).unwrap();
+}
+
+#[test]
+fn scrollbar_drags_and_jumps() {
+    let mut interaction = Interaction::new();
+    let mut text = TextPainter::new(FontLibrary::system("zh-CN").unwrap());
+    let list = Key::ROOT.child("list");
+    // 第二帧才知道内容多高，才有滚动条
+    scroller(&mut interaction, &mut text);
+    scroller(&mut interaction, &mut text);
+    let offset = |interaction: &Interaction<Message>| interaction.scroll_offset(list).1;
+    let near = |actual: f32, expected: f32| {
+        assert!((actual - expected).abs() < 0.5, "{actual} ≠ {expected}");
+    };
+    // 滑块长 48.5、能走 145.5，内容能滚 600。按在滑块上不跳
+    interaction.handle(&Event::PointerMoved { x: 195.0, y: 13.0 });
+    interaction.handle(&Event::PointerDown);
+    near(offset(&interaction), 0.0);
+    let moved = interaction.handle(&Event::PointerMoved { x: 195.0, y: 85.75 });
+    assert!(moved.changed);
+    near(offset(&interaction), 300.0);
+    // 拖到元素外面也跟着，超出的夹到头
+    interaction.handle(&Event::PointerMoved {
+        x: -500.0,
+        y: 900.0,
+    });
+    near(offset(&interaction), 600.0);
+    interaction.handle(&Event::PointerUp);
+    // 抬起之后指针怎么动都不滚
+    interaction.handle(&Event::PointerMoved { x: 100.0, y: 10.0 });
+    near(offset(&interaction), 600.0);
+    // 点轨道：滑块中间跳到指针处
+    scroller(&mut interaction, &mut text);
+    interaction.handle(&Event::PointerMoved { x: 195.0, y: 80.0 });
+    interaction.handle(&Event::PointerDown);
+    near(offset(&interaction), (80.0 - 24.25 - 3.0) / 145.5 * 600.0);
+    interaction.handle(&Event::PointerUp);
+    // 视口其余地方按下不算
+    let before = offset(&interaction);
+    interaction.handle(&Event::PointerMoved { x: 100.0, y: 150.0 });
+    interaction.handle(&Event::PointerDown);
+    interaction.handle(&Event::PointerMoved { x: 100.0, y: 50.0 });
+    near(offset(&interaction), before);
+}
+
+/// 选中第 50 项的 60 项菜单，开在 400 见方的窗口里；返回这一帧要滚进视野的元素。
+fn long_menu(interaction: &mut Interaction<Message>, text: &mut TextPainter) -> Vec<Key> {
+    let items: Vec<String> = (0..60).map(|index| format!("item {index}")).collect();
+    let items: Vec<&str> = items.iter().map(String::as_str).collect();
+    let theme = WidgetTheme::fluent(WidgetColors::LIGHT, 1.0);
+    let mut ui = Ui::new(interaction);
+    let menu = Menu::new(
+        &items,
+        Some(50),
+        (100.0, 100.0, 160.0, 32.0),
+        (400.0, 400.0),
+    )
+    .build(&mut ui, &theme, "menu", Message::Pick, Message::Up)
+    .unwrap();
+    let root = ui
+        .scene()
+        .node(
+            Style {
+                size: taffy::Size {
+                    width: taffy::Dimension::length(400.0),
+                    height: taffy::Dimension::length(400.0),
+                },
+                ..Style::default()
+            },
+            Visual::Group,
+            &[menu],
+        )
+        .unwrap();
+    let reveals = ui.take_reveals();
+    let (mut scene, elements) = ui.finish();
+    layout(&mut scene, root, text);
+    interaction.attach(&scene, root, elements).unwrap();
+    reveals
+}
+
+#[test]
+fn a_long_menu_opens_scrolled_to_its_selected_item_once() {
+    let mut text = TextPainter::new(FontLibrary::system("en").unwrap());
+    let mut interaction = Interaction::new();
+    let selected = Key::ROOT.child("menu").child(50_usize);
+    let reveals = long_menu(&mut interaction, &mut text);
+    assert_eq!(reveals, vec![selected]);
+    assert!(interaction.reveal(selected, 0.0));
+    // 打开之后的帧不再要求滚动，用户自己滚到哪就留在哪
+    assert!(long_menu(&mut interaction, &mut text).is_empty());
+    let (_, top, _, height) = interaction.rect(selected).unwrap();
+    assert!(
+        top >= 0.0 && top + height <= 400.0,
+        "selected item at {top}"
+    );
+}
+
+/// 200 × 200 的滚动区，顶上 50 点被盖住；800 高的内容里 400 处有一行可交互的。
+fn obscured_scroller(interaction: &mut Interaction<Message>, text: &mut TextPainter) {
+    use taffy::{Dimension, Size};
+
+    let theme = WidgetTheme::new(WidgetColors::LIGHT, 1.0);
+    let mut ui = Ui::new(interaction);
+    let row = ui
+        .scene()
+        .node(
+            Style {
+                position: taffy::Position::Absolute,
+                inset: taffy::Rect {
+                    left: taffy::LengthPercentageAuto::length(0.0),
+                    top: taffy::LengthPercentageAuto::length(400.0),
+                    right: taffy::LengthPercentageAuto::auto(),
+                    bottom: taffy::LengthPercentageAuto::auto(),
+                },
+                size: Size {
+                    width: Dimension::length(180.0),
+                    height: Dimension::length(20.0),
+                },
+                ..Style::default()
+            },
+            Visual::Group,
+            &[],
+        )
+        .unwrap();
+    let key = ui.key("row");
+    ui.interact(row, key, crate::ui::Interact::new());
+    let content = ui
+        .scene()
+        .node(
+            Style {
+                size: Size {
+                    width: Dimension::length(180.0),
+                    height: Dimension::length(800.0),
+                },
+                flex_shrink: 0.0,
+                ..Style::default()
+            },
+            Visual::Group,
+            &[row],
+        )
+        .unwrap();
+    let root = crate::ScrollArea::new(Style {
+        size: Size {
+            width: Dimension::length(200.0),
+            height: Dimension::length(200.0),
+        },
+        ..Style::default()
+    })
+    .obscured_top(50.0)
+    .build(&mut ui, &theme, "list", content)
+    .unwrap();
+    let (mut scene, elements) = ui.finish();
+    scene.layout(root, text).unwrap();
+    interaction.attach(&scene, root, elements).unwrap();
+}
+
+#[test]
+fn revealing_into_a_scroller_keeps_clear_of_its_obscured_top() {
+    let mut interaction = Interaction::new();
+    let mut text = TextPainter::new(FontLibrary::system("zh-CN").unwrap());
+    obscured_scroller(&mut interaction, &mut text);
+    obscured_scroller(&mut interaction, &mut text);
+    let row = Key::ROOT.child("row");
+    assert!(interaction.reveal(row, 0.0));
+    obscured_scroller(&mut interaction, &mut text);
+    // 先滚到它贴着视口底；再往下滚过头，倒回来时停在被盖住的那段下面，不藏进去
+    interaction.handle(&Event::PointerMoved { x: 100.0, y: 100.0 });
+    interaction.handle(&Event::Scroll { dx: 0.0, dy: 300.0 });
+    obscured_scroller(&mut interaction, &mut text);
+    let (_, top, _, _) = interaction.rect(row).unwrap();
+    assert!(top < 0.0, "row at {top}");
+    assert!(interaction.reveal(row, 0.0));
+    obscured_scroller(&mut interaction, &mut text);
+    let (_, top, _, _) = interaction.rect(row).unwrap();
+    assert!((top - 50.0).abs() < 0.5, "row at {top}");
 }

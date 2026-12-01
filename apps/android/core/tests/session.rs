@@ -2,6 +2,7 @@
 use std::path::Path;
 
 use qingjian_android::{Frame, InputOptions, Session};
+use qingjian_core::nine_key::Keypad;
 use qingjian_core::{Engine, Language};
 use qingjian_dictionary::Dictionary;
 use qingjian_translate::Glossary;
@@ -17,7 +18,7 @@ fn session() -> Session {
     let engine = Engine::new(Dictionary::from_path(sample("dict.tsv")).unwrap())
         .with_translator(Box::new(glossary));
     let code_table =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../assets/schemes/wubi86/table.tsv");
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../assets/sample/wubi86.tsv");
     let user_dir = std::env::temp_dir().join(format!("qingjian-session-{}", std::process::id()));
     Session::new(engine, code_table, sample(""), user_dir)
 }
@@ -55,7 +56,7 @@ fn commit_raw_returns_typed_letters() {
 fn backspace_to_empty_gives_empty_frame() {
     let mut session = session();
     session.push('n');
-    let frame = session.backspace();
+    let frame = session.backspace(false);
     assert!(frame.preedit.is_empty());
     assert!(frame.candidates.is_empty());
     assert!(frame.commit.is_empty());
@@ -120,7 +121,7 @@ fn forgetting_reports_a_notice() {
 #[test]
 fn nine_key_digits_compose_and_pin() {
     let mut session = session();
-    session.set_nine_key(true);
+    session.set_nine_key(Some(Keypad::Nine));
     type_keys(&mut session, "5243");
     let frame = session.push('2');
     assert_eq!(frame.preedit, "kai'fa");
@@ -132,6 +133,23 @@ fn nine_key_digits_compose_and_pin() {
     let frame = session.select(0);
     assert_eq!(frame.commit, "开发");
     assert!(frame.preedit.is_empty());
+}
+
+#[test]
+fn fourteen_key_codes_compose_and_pin() {
+    let mut session = session();
+    session.set_nine_key(Some(Keypad::Fourteen));
+    type_keys(&mut session, "JAUD");
+    let frame = session.push('A');
+    assert_eq!(frame.preedit, "kai'fa");
+    assert_eq!(frame.candidates[0].text, "开发");
+
+    session.pin("kai");
+    let frame = session.select(0);
+    assert_eq!(frame.commit, "开发");
+    session.set_nine_key(None);
+    type_keys(&mut session, "kaifa");
+    assert_eq!(session.select(0).commit, "开发");
 }
 
 #[test]
@@ -216,16 +234,24 @@ fn partial_selection_stays_in_the_composition() {
 }
 
 #[test]
-fn backspace_undoes_and_enter_keeps_held_words() {
+fn backspace_undoes_the_selection_at_the_end_of_the_pinyin() {
     let mut session = session();
     type_keys(&mut session, "nihaokaif");
     let frame = session.push('a');
     let frame = select_text(&mut session, &frame, "你好");
     assert!(frame.preedit.starts_with("你好"));
-    let frame = session.backspace();
-    assert!(!frame.preedit.contains("你好"));
-    assert!(frame.candidates.iter().any(|c| c.text == "你好"));
+    // 光标在末尾：退格撤回这次选择，拼音接回开头（`你hao|` → `nihao|`）
+    let frame = session.backspace(false);
+    assert!(frame.preedit.starts_with("ni"), "{:?}", frame.preedit);
+    assert!(!frame.preedit.contains("你好"), "{:?}", frame.preedit);
+    assert_eq!(frame.commit, "", "撤回不上屏");
+}
 
+#[test]
+fn enter_keeps_held_words() {
+    let mut session = session();
+    type_keys(&mut session, "nihaokaif");
+    let frame = session.push('a');
     let frame = select_text(&mut session, &frame, "你好");
     assert_eq!(frame.commit, "");
     assert_eq!(session.commit_raw().commit, "你好kaifa");
@@ -243,4 +269,20 @@ fn holding_selections_can_be_turned_off() {
     let frame = session.push('a');
     let frame = select_text(&mut session, &frame, "你好");
     assert_eq!(frame.commit, "你好");
+}
+
+#[test]
+fn clearing_offers_an_undo_until_text_comes_back() {
+    let mut session = session();
+    let frame = session.cleared("你好，世界");
+    assert_eq!(frame.candidates.len(), 1);
+    assert_eq!(frame.candidates[0].text, "撤销");
+    // 删完光标前是空的，壳问补全时留着
+    assert_eq!(session.complete("").candidates.len(), 1);
+    let frame = session.select(0);
+    assert_eq!(frame.commit, "你好，世界");
+    assert!(frame.candidates.is_empty());
+
+    session.cleared("abc");
+    assert!(session.complete("x").candidates.is_empty());
 }

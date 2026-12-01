@@ -1,7 +1,7 @@
 //! 快捷候选（搜狗「v 模式」的那一套）：不查词库、由输入本身直接算出来的候选。
 //!
-//! - `rq` / `sj` / `xq`：今天的日期、现在的时间、星期几，插在本地候选第二位起；打全拼出了「日期 / 时间 / 星期」
-//!   这几个词（`riqi`、九宫格的 `7474`）时同样跟在这个词后面（[`keyword_forms`]）。
+//! - `rq` / `sj` / `xq` / `jq` / `jr`：日期、时间、星期、节气、节日。独立拼音缩写优先展示整组；
+//!   全拼候选里的「日期 / 时间 / 星期」仍只在词后跟三种常用写法（[`keyword_forms`]）。
 //! - 表达式键（缺省 `v`）开头进表达式模式：`v1+2` 出 `3` 与 `1+2=3`，`v123` 出中文数字与金额（小写与大写），
 //!   `v123.5` 出小数读法与金额，同样各有小写与大写（一百二十三元五角 / 壹佰贰拾叁元伍角）；
 //!   `v1998-3-8`（四位年份 + 月 + 日，分隔符 `-` / `/` / `.`）出中文日期 `一九九八年三月八日` 与
@@ -11,9 +11,15 @@
 //! - `vuuid`（全拼下问字键是 `u` 时直接 `uuid`）出 UUID，`vts` 出时间戳（[`generated_forms`]）；值随机或随时间变，
 //!   由 Engine 按组句缓存，不走 [`candidates`]。
 
+mod base;
+mod bitwise;
 mod calendar;
+mod color;
 mod evaluator;
+pub mod modes;
 mod numeral;
+mod occasions;
+mod stat;
 mod uuid_forms;
 
 use jiff::Zoned;
@@ -30,18 +36,29 @@ pub use numeral::{
 };
 pub use uuid_forms::{UUID_KEYWORD, uuid_forms};
 
-/// 表达式键之后整段是 `uuid` / `ts` 时生成的写法；别的词为 `None`。每次调用都重新生成，组句里的缓存在 Engine。
-pub fn generated_forms(keyword: &str, now: &Zoned) -> Option<Vec<String>> {
+/// 「生成型」候选的词与它的参数：`ts`、`ts;`、`ts;2026-11-05`。
+///
+/// 带参数的子模式一律用 `;` 隔开；分号后面没东西就算空参数（`vts;` 与 `vts` 等价）。
+pub fn generated_call(body: &str) -> Option<(&'static str, &str)> {
+    match modes::parse(body)? {
+        modes::Mode::Uuid => Some((UUID_KEYWORD, "")),
+        modes::Mode::Timestamp { at } => Some((TIMESTAMP_KEYWORD, at)),
+        _ => None,
+    }
+}
+
+/// 表达式键之后整段是 `uuid` / `ts` 时生成的写法；别的词为 `None`。
+pub fn generated_forms(keyword: &str, args: &str, now: &Zoned) -> Option<Vec<String>> {
     match keyword {
         UUID_KEYWORD => Some(uuid_forms()),
-        TIMESTAMP_KEYWORD => Some(timestamp_forms(now)),
+        TIMESTAMP_KEYWORD => Some(timestamp_forms(now, args)),
         _ => None,
     }
 }
 
 /// 是不是 [`generated_forms`] 认的词。
-pub fn is_generated_keyword(keyword: &str) -> bool {
-    matches!(keyword, UUID_KEYWORD | TIMESTAMP_KEYWORD)
+pub fn is_generated_keyword(body: &str) -> bool {
+    generated_call(body).is_some()
 }
 
 /// 表达式模式的缺省前缀。`v` 不是任何拼音音节的开头，用它不会和拼音冲突。
@@ -79,6 +96,8 @@ pub fn could_be_unicode(body: &str) -> bool {
 /// 表达式模式下允许敲进缓冲区的非字母字符：数字与四则运算符号。
 /// 字母（`x` 当乘号）本来就能进缓冲区，不在此列。
 pub fn is_expression_char(c: char) -> bool {
+    // 分隔符不在这里：冒号分号只在子模式名之后才收（见 Engine::expression_input），
+    // 否则 `v123` 后面敲 `；` 会把分号收进缓冲区，候选也跟着没了
     c.is_ascii_digit() || matches!(c, '+' | '-' | '*' | '/' | '(' | ')' | '.' | '^')
 }
 
@@ -94,16 +113,56 @@ pub fn expression_char(c: char) -> Option<char> {
 
 /// 按输入算快捷候选；不是快捷输入时为空。`expression` 是表达式键；`now` 由调用方给，测试可固定时间。
 pub fn candidates(input: &str, expression: char, now: &Zoned) -> Vec<Candidate> {
-    let texts: Vec<String> = match input {
-        "rq" => date_forms(now),
-        "sj" => time_forms(now),
-        "xq" => weekday_forms(now),
-        _ => match input.strip_prefix(expression) {
-            Some(body) => expression_forms(body),
-            None => Vec::new(),
-        },
-    };
+    candidates_with_modes(input, expression, now, true)
+}
+
+/// 同 [`candidates`]，`sub_modes` 决定认不认 `vbit:` 这类子模式。
+///
+/// 子模式只在全拼下开着：双拼、注音、形码里缓冲区里的字母另有含义（`;` 是双拼的 ing 键、
+/// 是辅码触发键），把带冒号的串当子模式解析会把正常输入吃掉。
+pub fn candidates_with_modes(
+    input: &str,
+    expression: char,
+    now: &Zoned,
+    sub_modes: bool,
+) -> Vec<Candidate> {
+    let texts = calendar_forms(input, now).unwrap_or_else(|| {
+        input
+            .strip_prefix(expression)
+            .map_or_else(Vec::new, |body| expression_forms(body, now, sub_modes))
+    });
     as_candidates(texts)
+}
+
+/// 一条日历快捷：写的键（缩写在全拼下也当拼音用，所以靠 `calendar_forms` 先拦）与生成函数。
+type CalendarForm = (&'static str, fn(&Zoned) -> Vec<String>);
+
+/// 独立的日历缩写 → 各自的生成函数。加一条缩写只改这张表，不再往 `match` 里塞分支。
+const CALENDAR_FORMS: &[CalendarForm] = &[
+    ("rq", date_forms),
+    ("sj", time_forms),
+    ("xq", weekday_forms),
+    ("jq", solar_term_forms),
+    ("jr", festival_forms),
+];
+
+/// 节气：从今天起接下来 24 个，按距今天数排。
+fn solar_term_forms(now: &Zoned) -> Vec<String> {
+    occasions::solar_terms(now.date())
+}
+
+/// 节日：公历固定日、按第几个星期几算的、农历的（春节端午中秋这些）以及清明，按距今天数排。
+fn festival_forms(now: &Zoned) -> Vec<String> {
+    occasions::festivals(now.date())
+}
+
+/// 独立的日历缩写。末尾的分隔符不影响快捷候选，允许重查此刻时间。
+pub(crate) fn calendar_forms(input: &str, now: &Zoned) -> Option<Vec<String>> {
+    let key = input.trim_end_matches('\'');
+    CALENDAR_FORMS
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, forms)| forms(now))
 }
 
 /// 快捷写法包成候选。
@@ -121,14 +180,20 @@ pub(crate) fn as_candidates(texts: Vec<String>) -> Vec<Candidate> {
         .collect()
 }
 
+/// 打全拼打出来的词 → 对应的快捷写法（`日期` 出 `rq` 那一串）。同样是查表，加一条只改表。
+const KEYWORD_FORMS: &[CalendarForm] = &[
+    ("日期", date_forms),
+    ("时间", time_forms),
+    ("星期", weekday_forms),
+];
+
 /// 打全拼出的词是「日期 / 时间 / 星期」时对应的快捷写法，同 `rq` / `sj` / `xq`；别的词为空。
 pub fn keyword_forms(word: &str, now: &Zoned) -> Vec<String> {
-    match word {
-        "日期" => date_forms(now),
-        "时间" => time_forms(now),
-        "星期" => weekday_forms(now),
-        _ => Vec::new(),
-    }
+    KEYWORD_FORMS
+        .iter()
+        .find(|(name, _)| *name == word)
+        .map(|(_, forms)| forms(now))
+        .unwrap_or_default()
 }
 
 /// 金额最多几位小数（角、分）。
@@ -136,11 +201,29 @@ const AMOUNT_FRACTION_DIGITS: usize = 2;
 
 /// 表达式键之后的部分：一个数出中文数字与金额，四位年份加月日的日期出日期写法，其余当四则运算出结果与「算式=结果」。
 /// 顺序是要紧的：`1998` 与 `1998.3` 是数字与小数，先于日期；四位年份的 `1998-3-8` 才当日期，落在算式之前。
-fn expression_forms(body: &str) -> Vec<String> {
-    if let Some(forms) = number_forms(body) {
-        return forms;
+fn expression_forms(body: &str, now: &Zoned, sub_modes: bool) -> Vec<String> {
+    // 子模式优先：`bit:` 这些带冒号的，认出来就只走那一条，不再按四则去猜
+    if sub_modes && let Some(mode) = modes::parse(body) {
+        return mode_forms(mode);
     }
-    if let Some(forms) = input_date_forms(body) {
+    let mut forms = number_forms(body).unwrap_or_default();
+    // 日期与数字可以并存：`v1234.5` 既是一千二百三十四点五，也可以是 1234 年 5 月，
+    // 后者排在后面，不抢前面的常用读法
+    let mut dated = false;
+    if let Some(date_forms) = input_date_forms(body, now) {
+        forms.extend(date_forms);
+        dated = true;
+    }
+    if !forms.is_empty() {
+        // 写法同时像日期又像算式时（`v1998-3-8`：1998 年 3 月 8 日 / 1987），两头都给：
+        // 日期在前，算式跟在后 —— 别因为多认了日期就把算式的老用法弄丢。
+        if dated
+            && let Some(result) = evaluate(body)
+            && result != body.trim()
+        {
+            forms.push(result.clone());
+            forms.push(format!("{body}={result}"));
+        }
         return forms;
     }
     match evaluate(body) {
@@ -149,6 +232,35 @@ fn expression_forms(body: &str) -> Vec<String> {
     }
 }
 
+/// 子模式的候选。
+fn mode_forms(mode: modes::Mode<'_>) -> Vec<String> {
+    match mode {
+        // 生成型（`uuid` / `ts`）由 Engine 走 `generated_candidates`：随机值与时刻要按组句缓存，
+        // 不能每次查询都重算。走到这里说明是别处直接调 `shortcut::candidates`，给空即可
+        modes::Mode::Uuid | modes::Mode::Timestamp { .. } => Vec::new(),
+        modes::Mode::Bit { width, body } => {
+            let Some(result) = bitwise::evaluate(body, width) else {
+                return Vec::new();
+            };
+            let forms = result.forms();
+            // 与老四则的 `1+2=3` 同一套：第二条就是「敲的式子 = 结果」
+            match forms.first() {
+                Some(first) if !body.contains('=') && body.trim() != first.as_str() => {
+                    let mut out = vec![first.clone(), format!("{body}={first}")];
+                    out.extend(forms.into_iter().skip(1));
+                    out
+                }
+                _ => forms,
+            }
+        }
+        modes::Mode::Base { args } => base::forms(args),
+        modes::Mode::Stat { args } => stat::forms(args),
+        modes::Mode::Color { args } => color::forms(args)
+            .into_iter()
+            .map(|(value, _)| value)
+            .collect(),
+    }
+}
 /// 单个非负数（`123`、`123.5`）：中文数字在前，金额在后；小数超过两位没有金额写法。
 /// 末尾刚敲了 `.`（`123.`）按整数给，候选不闪。
 fn number_forms(body: &str) -> Option<Vec<String>> {
@@ -216,33 +328,100 @@ mod tests {
 
     #[test]
     fn calendar_shortcuts() {
-        assert_eq!(texts("rq"), ["2026年9月3日", "2026-09-03", "2026/09/03"]);
-        assert_eq!(
-            texts("sj"),
-            ["19:06", "19:06:23", "19点06分", "20260903190623"]
+        // 头三个会紧跟本地首选，放的是日常最常用的三种写法
+        let rq = texts("rq");
+        assert_eq!(&rq[..3], ["2026年9月3日", "2026-09-03", "9月3日"]);
+        assert!(rq.contains(&"2026/09/03".to_owned()), "{rq:?}");
+        assert!(rq.contains(&"2026年9月3日 星期四".to_owned()), "{rq:?}");
+        assert!(rq.contains(&"2026年9月3号".to_owned()), "{rq:?}");
+        assert!(rq.contains(&"20260903".to_owned()), "{rq:?}");
+        assert!(rq.contains(&"二〇二六年九月三日".to_owned()), "{rq:?}");
+        let sj = texts("sj");
+        assert_eq!(&sj[..3], ["19:06", "19点06分", "19:06:23"]);
+        assert!(sj.contains(&"19:06:23.000".to_owned()), "{sj:?}");
+        assert!(sj.contains(&"20260903190623".to_owned()), "{sj:?}");
+        // Unix 秒 / 毫秒不混在 `sj` 里，要时间戳敲 `vts`
+        assert!(
+            !sj.iter()
+                .any(|t| matches!(t.len(), 10 | 13) && t.bytes().all(|b| b.is_ascii_digit())),
+            "{sj:?}"
         );
-        assert_eq!(texts("xq"), ["星期四", "周四"]);
+        let xq = texts("xq");
+        assert_eq!(&xq[..2], ["星期四", "周四"]);
         assert!(texts("rqi").is_empty());
     }
 
     #[test]
     fn timestamp_forms_cover_unix_and_rfc3339() {
         assert_eq!(
-            timestamp_forms(&now()),
+            timestamp_forms(&now(), ""),
             [
                 "1788462383",
-                "2026-09-03T19:06:23Z",
+                "2026-09-03T19:06:23.000Z",
                 "1788462383000",
-                "2026-09-03T19:06:23+00:00"
+                "2026-09-03T19:06:23.000+00:00"
             ]
         );
         let beijing = now().with_time_zone(TimeZone::fixed(jiff::tz::offset(8)));
-        assert_eq!(timestamp_forms(&beijing)[1], "2026-09-03T19:06:23Z");
-        assert_eq!(timestamp_forms(&beijing)[3], "2026-09-04T03:06:23+08:00");
+        assert_eq!(timestamp_forms(&beijing, "")[1], "2026-09-03T19:06:23.000Z");
+        assert_eq!(
+            timestamp_forms(&beijing, "")[3],
+            "2026-09-04T03:06:23.000+08:00"
+        );
         assert!(is_generated_keyword("ts") && is_generated_keyword("uuid"));
         assert!(!is_generated_keyword("t"));
     }
 
+    #[test]
+    fn timestamp_accepts_a_date_argument() {
+        // `vts;2026-11-05`：按那天本地零点算，三种分隔符等价
+        let dashed = timestamp_forms(&now(), "2026-11-05");
+        assert_eq!(dashed.len(), 4, "{dashed:?}");
+        assert!(dashed[1].starts_with("2026-11-05T") && dashed[1].ends_with(".000Z"));
+        assert!(dashed[3].starts_with("2026-11-05T00:00:00.000"));
+        assert_eq!(timestamp_forms(&now(), "2026.11.5"), dashed);
+        assert_eq!(timestamp_forms(&now(), "2026/11/5"), dashed);
+        // 空参数是此刻
+        assert_eq!(timestamp_forms(&now(), ""), timestamp_forms(&now(), " "));
+        // 日期不合法就不出候选
+        assert!(timestamp_forms(&now(), "2026-2-30").is_empty());
+        assert!(timestamp_forms(&now(), "2026-11").is_empty());
+    }
+
+    #[test]
+    fn timestamp_accepts_a_full_moment() {
+        // 年月日时分秒（分隔符带冒号，输入法里敲得进去）
+        let full = timestamp_forms(&now(), "2024-03-04.12:09:38");
+        assert!(full[3].contains("T12:09:38.000"), "{full:?}");
+        // 年月日时分秒毫秒：第七段才是毫秒
+        let millis = timestamp_forms(&now(), "2024.3.4.12.9.38.383");
+        assert!(millis[3].contains("T12:09:38.383"), "{millis:?}");
+        // 六段就是到秒，不按数值猜毫秒：60 秒越界，不出候选
+        let second = timestamp_forms(&now(), "2024.3.4.12.9.59");
+        assert!(second[3].contains("T12:09:59.000"), "{second:?}");
+        assert!(timestamp_forms(&now(), "2024.3.4.12.9.60").is_empty());
+        // 时分
+        let hour_minute = timestamp_forms(&now(), "2024.3.4.12.9");
+        assert!(hour_minute[3].contains("T12:09:00.000"), "{hour_minute:?}");
+        // 越界的不出候选
+        assert!(timestamp_forms(&now(), "2024.3.4.25.0").is_empty());
+        assert!(timestamp_forms(&now(), "2024.3.4.12.60").is_empty());
+        // 分号也能当参数内部的分隔符，几种符号可以混用
+        let semis = timestamp_forms(&now(), "2024;3;4;12;9;38;383");
+        assert!(semis[3].contains("T12:09:38.383"), "{semis:?}");
+        let hybrid = timestamp_forms(&now(), "2024.3.4-12:9.38.383");
+        assert!(hybrid[3].contains("T12:09:38.383"), "{hybrid:?}");
+    }
+
+    #[test]
+    fn generated_call_splits_the_argument() {
+        assert_eq!(generated_call("ts"), Some(("ts", "")));
+        assert_eq!(generated_call("ts;"), Some(("ts", "")));
+        assert_eq!(generated_call("ts;2026-11-05"), Some(("ts", "2026-11-05")));
+        assert_eq!(generated_call("ts；2026-11-05"), Some(("ts", "2026-11-05")));
+        assert_eq!(generated_call("uuid"), Some(("uuid", "")));
+        assert_eq!(generated_call("t"), None);
+    }
     #[test]
     fn keyword_shortcuts() {
         assert_eq!(keyword_forms("日期", &now()), texts("rq"));
@@ -282,16 +461,56 @@ mod tests {
     }
 
     #[test]
+    fn bit_submode() {
+        // 位运算：位宽与符号由子模式名给
+        let hex = texts("vbit8:0xff");
+        assert!(!hex.is_empty(), "{hex:?}");
+        assert!(hex.iter().any(|t| t == "-1"), "{hex:?}");
+        // 全角冒号、分号都当分隔符
+        assert_eq!(texts("vbit8：1<<3"), texts("vbit8:1<<3"));
+        assert_eq!(texts("vbit8;1<<3"), texts("vbit8:1<<3"));
+        // 认不出来的名字退回缺省计算（`foo:bar` 不是算式，也不出候选）
+        assert!(texts("vfoo:bar").is_empty());
+        // 不带冒号仍是缺省计算
+        assert_eq!(texts("v1+2"), ["3", "1+2=3"]);
+    }
+
+    #[test]
+    fn base_and_stat_submodes() {
+        // 进制转换
+        let hex = texts("vbase;128;16");
+        assert_eq!(hex[0], "80", "{hex:?}");
+        assert!(hex.iter().any(|t| t == "128(10) = 80(16)"), "{hex:?}");
+        assert_eq!(texts("vbase;255;2")[0], "11111111");
+        // 统计：候选项是纯数字，按固定顺序（平均、中位数、众数、方差…）
+        let stat = texts("vstat;1;2;3;4");
+        assert_eq!(stat[0], "2.5", "{stat:?}");
+        assert_eq!(stat[1], "2.5", "{stat:?}");
+        assert!(stat.iter().any(|t| t == "1 2 3 4"), "{stat:?}");
+        // 参数分隔符全角半角都认
+        assert_eq!(texts("vbase；128；16")[0], "80");
+        assert_eq!(texts("vstat；1；2；3；4")[0], "2.5");
+    }
+
+    #[test]
     fn date_inputs_in_expression_mode() {
-        assert_eq!(
-            texts("v1998-3-8"),
-            ["一九九八年三月八日", "1998年3月8日", "1998-03-08"]
-        );
-        // `-` / `/` / `.` 都当分隔符，补零也认
-        assert_eq!(texts("v1998/3/8")[0], "一九九八年三月八日");
-        assert_eq!(texts("v2006.12.25")[0], "二〇〇六年十二月二十五日");
-        assert_eq!(texts("v1998-03-08")[0], "一九九八年三月八日");
-        // 年份不是四位、段数不对、月日不合法 → 仍按算式
+        let date = texts("v1998.3.8");
+        assert_eq!(date[0], "一九九八年三月八日");
+        assert_eq!(date[1], "1998年3月8日");
+        assert_eq!(date[2], "1998-03-08");
+        // `-` 与 `/` 也是分隔符：日期在前，算式结果跟在后面，两者都保留
+        let dashed = texts("v1998-3-8");
+        assert_eq!(dashed[0], "一九九八年三月八日");
+        assert!(dashed.iter().any(|t| t == "1987"), "{dashed:?}");
+        let slashed = texts("v1998/3/8");
+        assert_eq!(slashed[0], "一九九八年三月八日");
+        assert!(slashed.iter().any(|t| t == "83.25"), "{slashed:?}");
+        // 补零也认
+        assert_eq!(texts("v1998.03.08")[0], "一九九八年三月八日");
+        assert_eq!(texts("v2006-12-25")[0], "二〇〇六年十二月二十五日");
+        // 混用分隔符不算日期（`1998-3.8` 切成什么说不清），只剩算式
+        assert_eq!(texts("v1998-3.8")[0], "1994.2");
+        // 年份不够、段数不对、月日不合法 → 仍按算式
         assert_eq!(texts("v1-2-3"), ["-4", "1-2-3=-4"]);
         assert_eq!(texts("v98-3-8"), ["87", "98-3-8=87"]);
         assert_eq!(texts("v1998-2-30"), ["1966", "1998-2-30=1966"]);
@@ -299,12 +518,83 @@ mod tests {
         // 数字与小数写法不受日期影响
         assert_eq!(texts("v1998")[0], "一千九百九十八");
         assert_eq!(texts("v1998.3")[0], "一千九百九十八点三");
+        // 数字之后还会跟一条日期读法，不抢第一位
+        assert!(texts("v1998.3").iter().any(|t| t.contains("年")));
+    }
+
+    #[test]
+    fn date_precision_follows_segment_count() {
+        // 一段＝年、两段＝年月、三段＝年月日，三种分隔符一致
+        for sep in ['.', '-', '/'] {
+            assert!(
+                texts("v1632").iter().any(|t| t.contains("年")),
+                "v1632 应给日期读法"
+            );
+            let year_month = format!("v1632{sep}5");
+            assert!(
+                texts(&year_month).iter().any(|t| t == "1632年5月"),
+                "{year_month} 应给年月"
+            );
+            let full = format!("v1632{sep}5{sep}20");
+            assert!(
+                texts(&full).iter().any(|t| t == "1632-05-20"),
+                "{full} 应给完整日期"
+            );
+        }
+    }
+
+    #[test]
+    fn date_shift_by_days() {
+        // 往前 7 天、往后 30 天
+        let back = texts("v1234.9.9-7");
+        assert!(back.iter().any(|t| t == "1234-09-02"), "{back:?}");
+        assert_eq!(back[0], "一二三四年九月二日", "{back:?}");
+        let forward = texts("v1234.9.9+30");
+        assert!(forward.iter().any(|t| t == "1234-10-09"), "{forward:?}");
+        // 跨月、跨年、闰年都按日历算
+        assert!(texts("v2024.2.28+1").iter().any(|t| t == "2024-02-29"));
+        assert!(texts("v2023.2.28+1").iter().any(|t| t == "2023-03-01"));
+        assert!(texts("v2023.12.31+1").iter().any(|t| t == "2024-01-01"));
+        assert!(texts("v2024.1.1-1").iter().any(|t| t == "2023-12-31"));
+        // 偏移的减号不能和日期的减号撞（那是四段日期）
+        assert!(texts("v1234/9/9+7").iter().any(|t| t == "1234-09-16"));
+        assert!(texts("v1234-9-9+7").iter().any(|t| t == "1234-09-16"));
+        assert_eq!(texts("v1998-3-8-1"), ["1986", "1998-3-8-1=1986"]);
+        assert_eq!(texts("v1-2-3"), ["-4", "1-2-3=-4"]);
+        assert_eq!(texts("v98-3-8")[0], "87");
+    }
+
+    #[test]
+    fn now_and_offsets() {
+        // 测试把「现在」固定在 2026-09-03（见 tests::now）
+        let today = texts("vnow");
+        assert_eq!(today, texts("rq"));
+        assert!(today.iter().any(|t| t == "2026-09-03"), "{today:?}");
+        assert!(texts("vnow+4").iter().any(|t| t == "2026-09-07"));
+        assert!(texts("vnow-4").iter().any(|t| t == "2026-08-30"));
+        // 分号 / 冒号分隔，符号可省
+        assert!(texts("vnow;-4").iter().any(|t| t == "2026-08-30"));
+        assert!(texts("vnow;4").iter().any(|t| t == "2026-09-07"));
+        assert!(texts("vnow：+10").iter().any(|t| t == "2026-09-13"));
+        // `now` 之外的写法不变
+        assert!(texts("v2026.9.3").iter().any(|t| t == "2026-09-03"));
+        assert_eq!(texts("v1+2")[0], "3");
     }
 
     #[test]
     fn expression_chars() {
         assert!(is_expression_char('7'));
         assert!(is_expression_char('('));
+        // 分隔符**不是**算式字符：冒号分号只在子模式名之后由 `Engine::expression_input` 放行。
+        // 收在这里的话，`v123` 后面敲 `；` 会把分号收进缓冲区，候选也跟着没了。
+        assert!(!is_expression_char(':'));
+        assert!(!is_expression_char(';'));
+        assert!(!is_expression_char('：'));
+        assert!(!is_expression_char('；'));
+        // 逗号、百分号**不是**算式的一部分：中文模式下它们是标点，
+        // 敲下去要先上屏候选再补标点（`expression_mode_other_punctuation_commits_then_applies`）
+        assert!(!is_expression_char(','));
+        assert!(!is_expression_char('%'));
         assert!(!is_expression_char('='));
         assert!(!is_expression_char('x'));
         assert_eq!(expression_char('×'), Some('*'));

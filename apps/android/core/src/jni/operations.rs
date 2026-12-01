@@ -3,6 +3,7 @@
 use ::jni::JNIEnv;
 use ::jni::objects::{JObject, JString};
 use ::jni::sys::{jboolean, jint, jlong, jstring};
+use qingjian_core::nine_key::Keypad;
 
 use super::frame;
 use crate::session::Session;
@@ -25,8 +26,9 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_backspace<'loca
     env: JNIEnv<'local>,
     _this: JObject<'local>,
     handle: jlong,
+    repeat: jboolean,
 ) -> jstring {
-    frame(env, handle, Session::backspace)
+    frame(env, handle, |session| session.backspace(repeat != 0))
 }
 
 #[unsafe(no_mangle)]
@@ -40,6 +42,28 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_select<'local>(
         return std::ptr::null_mut();
     };
     frame(env, handle, |session| session.select(index))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_toggleSingleChars<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> jstring {
+    frame(env, handle, Session::toggle_single_chars)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_moveCaret<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    index: jint,
+) -> jstring {
+    let Ok(index) = usize::try_from(index) else {
+        return std::ptr::null_mut();
+    };
+    frame(env, handle, |session| session.move_caret(index))
 }
 
 #[unsafe(no_mangle)]
@@ -80,6 +104,20 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_commitRaw<'loca
     frame(env, handle, Session::commit_raw)
 }
 
+/// 删除键上划清掉了光标前的 `text`（壳已经删了）：帧里放一个「撤销」。
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_cleared<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    text: JString<'local>,
+) -> jstring {
+    let Ok(text) = env.get_string(&text).map(String::from) else {
+        return std::ptr::null_mut();
+    };
+    frame(env, handle, |session| session.cleared(&text))
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_clear<'local>(
     env: JNIEnv<'local>,
@@ -95,8 +133,14 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_setNineKey<'loc
     _this: JObject<'local>,
     handle: jlong,
     on: jboolean,
+    fourteen: jboolean,
 ) -> jstring {
-    frame(env, handle, |session| session.set_nine_key(on != 0))
+    let keypad = match (on != 0, fourteen != 0) {
+        (false, _) => None,
+        (true, false) => Some(Keypad::Nine),
+        (true, true) => Some(Keypad::Fourteen),
+    };
+    frame(env, handle, |session| session.set_nine_key(keypad))
 }
 
 #[unsafe(no_mangle)]

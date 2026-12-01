@@ -1,6 +1,7 @@
 //! 查词、切分、光标与上屏消耗。
 
 use super::*;
+use crate::ranking::FIRST_SINGLE_CHAR_BY;
 
 #[test]
 fn exact_word_first_then_longer_then_prefix_expansions_then_prefix_words() {
@@ -111,10 +112,102 @@ fn marked_text_joins_best_segmentation_with_apostrophes() {
 
 #[test]
 fn prefix_words_appear_after_full_matches() {
-    // 开放 / 开饭 来自 `kai f… a zhe` 这种切分的前缀 `kai f…`，排在覆盖更多字母的 开发 之后
+    // 开放 / 开饭 来自 `kai f… a zhe` 这种把 `fa` 拆开的切分，`kai fa zhe` 读得通时排到最后，单字 开 在它们前面
     let all = texts("kaifazhe");
     assert_eq!(&all[..2], ["开发者", "开发"]);
-    assert_eq!(all.last().map(String::as_str), Some("开"));
+    let mut last = all[all.len() - 2..].to_vec();
+    last.sort();
+    assert_eq!(last, ["开放", "开饭"]);
+    assert!(all.contains(&"开".to_owned()));
+}
+
+fn texts_in(dictionary: &str, input: &str) -> Vec<String> {
+    let mut engine = Engine::new(Dictionary::parse(dictionary).unwrap());
+    engine.set_input(input);
+    engine
+        .query()
+        .unwrap()
+        .candidates
+        .items
+        .into_iter()
+        .filter(|c| c.kind != CandidateKind::Sentence)
+        .map(|c| c.text)
+        .collect()
+}
+
+fn position(all: &[String], text: &str) -> usize {
+    all.iter()
+        .position(|t| t == text)
+        .unwrap_or_else(|| panic!("{text} 不在候选里：{all:?}"))
+}
+
+#[test]
+fn single_chars_come_before_guessed_words_and_split_readings() {
+    // 整段读得通（`shi shan`）但词库里没有想要的词：猜出来的长词至多三条，然后是首音节的单字，
+    // 拆开 `shan` 读出来的（`shi s… h… an` 的 事实、`shi sha n…` 的 是啥呢）排在单字后面
+    let dictionary = concat!(
+        "是\tshi\t9000\n时\tshi\t8000\n石山\tshi shan\t100\n",
+        "时尚\tshi shang\t9000\n世上\tshi shang\t8000\n史上\tshi shang\t7000\n事上\tshi shang\t6000\n",
+        "时尚潮流\tshi shang chao liu\t5000\n事实\tshi shi\t9000\n是啥呢\tshi sha ne\t9000\n",
+    );
+    let all = texts_in(dictionary, "shishan");
+    assert_eq!(all[0], "石山");
+    for guess in ["时尚", "世上", "史上"] {
+        assert!(position(&all, guess) < position(&all, "是"), "{all:?}");
+    }
+    for later in ["事上", "时尚潮流", "事实", "是啥呢"] {
+        assert!(position(&all, "时") < position(&all, later), "{all:?}");
+    }
+}
+
+#[test]
+fn long_input_without_a_word_offers_the_first_syllables_chars_after_a_few_words() {
+    // #769：整段没有词时，盖住开头几个音节的词至多几个，接着就是首音节的单字，不穿插也不用翻几页
+    let dictionary = concat!(
+        "实验室\tshi yan shi\t9000\n十堰市\tshi yan shi\t8000\n试验室\tshi yan shi\t7000\n",
+        "实验\tshi yan\t9000\n试验\tshi yan\t8000\n是\tshi\t9000\n时\tshi\t8000\n十\tshi\t7000\n",
+    );
+    let all = texts_in(dictionary, "shiyanshiqing");
+    assert_eq!(
+        &all[..8],
+        [
+            "实验室",
+            "十堰市",
+            "试验室",
+            "实验",
+            "试验",
+            "是",
+            "时",
+            "十"
+        ]
+    );
+}
+
+#[test]
+fn sentences_and_many_words_still_leave_a_first_syllable_char_on_the_first_page() {
+    // #769：整句与词合起来占满第一页时，第一个单字最晚在第 9 位，让出来的词排在单字后面
+    let dictionary = concat!(
+        "实验室\tshi yan shi\t9000\n十堰市\tshi yan shi\t8000\n试验室\tshi yan shi\t7000\n",
+        "实验师\tshi yan shi\t6000\n实验\tshi yan\t9000\n试验\tshi yan\t8000\n饰演\tshi yan\t7000\n",
+        "是\tshi\t9000\n时\tshi\t8000\n情\tqing\t9000\n轻\tqing\t8000\n清\tqing\t7000\n",
+    );
+    let mut engine = Engine::new(Dictionary::parse(dictionary).unwrap());
+    engine.set_input("shiyanshiqing");
+    let items = engine.query().unwrap().candidates.items;
+    let texts: Vec<&str> = items.iter().map(|c| c.text.as_str()).collect();
+    let sentences = items
+        .iter()
+        .take_while(|c| c.kind == CandidateKind::Sentence)
+        .count();
+    assert!(sentences >= 3, "{texts:?}");
+    let first = position_of(&texts, "是");
+    assert!(first < FIRST_SINGLE_CHAR_BY, "{texts:?}");
+    assert_eq!(texts[first + 1], "时", "{texts:?}");
+    assert!(position_of(&texts, "饰演") > first, "{texts:?}");
+}
+
+fn position_of(texts: &[&str], text: &str) -> usize {
+    texts.iter().position(|t| *t == text).unwrap_or(usize::MAX)
 }
 
 #[test]
@@ -138,7 +231,7 @@ fn keyboard_u_umlaut_spelling_matches_canonical_dictionary_keys() {
 
     engine.set_input("celue");
     let query = engine.query().unwrap();
-    assert_eq!(query.marked_text(), "ce'lue");
+    assert_eq!(query.marked_text(), "ce'lüe");
     assert_eq!(query.candidates.items[0].text, "策略");
     assert_eq!(query.candidates.items[0].syllables, ["ce", "lve"]);
     let strategy = query.candidates.items[0].clone();
@@ -162,7 +255,7 @@ fn keyboard_v_after_jqxy_matches_u_dictionary_keys() {
 
     engine.set_input("tiqv");
     let query = engine.query().unwrap();
-    assert_eq!(query.marked_text(), "ti'qv");
+    assert_eq!(query.marked_text(), "ti'qu");
     assert_eq!(query.candidates.items[0].text, "提取");
     assert_eq!(query.candidates.items[0].syllables, ["ti", "qu"]);
 
@@ -284,25 +377,30 @@ fn trailing_initial_sentence_yields_to_a_word_covering_the_whole_input() {
 }
 
 #[test]
-fn shortcuts_follow_the_first_local_candidate() {
-    let all = texts("rq");
-    let shortcut = all.iter().position(|t| t.ends_with('日')).unwrap();
-    assert!(shortcut <= 1);
-    assert!(all.iter().any(|t| t.contains('-')));
-
-    let mut engine = engine();
-    engine.set_input("xq");
-    let query = engine.query().unwrap();
-    let weekday = query
-        .candidates
-        .items
-        .iter()
-        .find(|c| c.kind == CandidateKind::Shortcut)
-        .unwrap()
-        .clone();
-    assert!(weekday.text.starts_with("星期"));
-    engine.commit(&weekday);
-    assert!(engine.composition().is_empty());
+fn standalone_calendar_shortcuts_precede_dictionary_words_when_switched_on() {
+    let mut engine =
+        Engine::new(Dictionary::parse("世纪\tshi ji\t1000\n日期\tri qi\t1000\n").unwrap());
+    engine.set_calendar_shortcuts_first(true);
+    for (input, minimum) in [("rq", 17), ("sj", 18), ("jq", 24), ("xq", 3), ("jr", 23)] {
+        engine.set_input(input);
+        let items = engine.query().unwrap().candidates.items;
+        assert!(
+            items
+                .iter()
+                .take_while(|c| c.kind == CandidateKind::Shortcut)
+                .count()
+                >= minimum,
+            "{input}"
+        );
+    }
+    // 输入没打完（`sji`）、末尾带分隔符（`sj'`）这两种边界不受开关影响
+    engine.set_input("sji");
+    assert_eq!(engine.query().unwrap().candidates.items[0].text, "世纪");
+    engine.set_input("sj'");
+    assert_eq!(
+        engine.query().unwrap().candidates.items[0].kind,
+        CandidateKind::Shortcut
+    );
 }
 
 #[test]
@@ -319,12 +417,19 @@ fn full_pinyin_keyword_brings_its_shortcuts() {
         .collect();
     assert_eq!(all[0], "时间");
     assert!(all[1].contains(':'), "时间之后紧跟现在的时间：{all:?}");
-    // 一组写法只出一遍
-    assert_eq!(all.iter().filter(|t| t.contains(':')).count(), 2);
+    // 一组写法只出一遍；多出来的写法垫到末尾，不挤走第一页的词
+    assert_eq!(all.iter().take(4).filter(|t| t.contains(':')).count(), 2);
+    let unique: std::collections::HashSet<_> = all.iter().collect();
+    assert_eq!(unique.len(), all.len(), "候选不该重复：{all:?}");
+    // 多出来的写法垫在末尾，不占第一页：这条样本里 `shijian` 的整句之后还有别的词
+    assert!(
+        all.iter().skip(4).any(|t| t.contains(':')),
+        "第十条之后还该有写法：{all:?}"
+    );
 }
 
 #[test]
-fn ng_alone_gives_en_interjection_first_in_full_pinyin_only() {
+fn ng_alone_gives_en_interjection_first_in_full_pinyin() {
     let mut engine = engine();
     engine.set_input("ng");
     let query = engine.query().unwrap();
@@ -336,9 +441,30 @@ fn ng_alone_gives_en_interjection_first_in_full_pinyin_only() {
     engine.set_input("ngh");
     assert!(texts_of(&engine).iter().all(|t| t != "嗯"));
 
+    // hng 只有 哼；hm 还是 好吗 一类的简拼，噷 排第二
+    engine.set_input("hng");
+    assert_eq!(texts_of(&engine)[0], "哼");
+    engine.set_input("hm");
+    assert!(
+        texts_of(&engine)
+            .iter()
+            .position(|t| t == "噷")
+            .is_some_and(|at| at <= 1)
+    );
+}
+
+#[test]
+fn shuangpin_ng_offers_en_second_after_neng() {
+    // #880：小鹤里 ng 是 neng，能 留在第一，嗯 跟在后面；双拼的 hm / hng 是别的音，不给叹词
+    let dictionary = Dictionary::parse("能\tneng\t90000\n").unwrap();
+    let mut engine = Engine::new(dictionary);
     engine.set_shuangpin(Some(Scheme::Xiaohe));
     engine.set_input("ng");
-    assert!(texts_of(&engine).iter().all(|t| t != "嗯"));
+    let texts = texts_of(&engine);
+    assert_eq!(texts[0], "能");
+    assert_eq!(texts[1], "嗯");
+    engine.set_input("hm");
+    assert!(texts_of(&engine).iter().all(|t| t != "噷"));
 }
 
 #[test]
@@ -538,6 +664,420 @@ fn committing_the_rest_after_a_separator_split_consumes_it() {
     assert!(engine.composition().is_empty());
 }
 
+#[test]
+fn completions_stay_in_front_while_the_last_syllable_is_still_being_typed() {
+    // `jixub` 的 b 还没打完：补全正是用户要往下打的，不限条数，也不把单字提前
+    let dictionary = concat!(
+        "继续\tji xu\t9000\n继续保留\tji xu bao liu\t900\n继续秉承\tji xu bing cheng\t800\n",
+        "继续北上\tji xu bei shang\t700\n继续奔跑\tji xu ben pao\t600\n及\tji\t9000\n",
+    );
+    let all = texts_in(dictionary, "jixub");
+    for completion in ["继续保留", "继续秉承", "继续北上", "继续奔跑"] {
+        assert!(
+            position(&all, completion) < position(&all, "继续"),
+            "{all:?}"
+        );
+    }
+    assert!(position(&all, "继续") < position(&all, "及"), "{all:?}");
+}
+
+#[test]
+fn split_readings_keep_their_place_when_no_word_reads_as_typed() {
+    // `wodei` 想打 我的（口语 dei）：`wo dei` 读不出词，`wo d… ei` 的前缀 我的 正是要的，不往后放
+    let dictionary = "我的\two de\t9000\n我带\two dai\t800\n我\two\t9000\n沃\two\t100\n";
+    let all = texts_in(dictionary, "wodei");
+    assert_eq!(all[0], "我的");
+    assert!(position(&all, "我") < position(&all, "沃"), "{all:?}");
+}
+
+#[test]
+fn split_readings_far_from_the_typed_pinyin_come_after_every_single_char() {
+    // #854：`nihao` 读成 `ni h… ao` 捞出的 你会、霓虹 读音对不上，排在首音节全部单字之后；
+    // 只差一个字母的（你喝 nihe）留在单字中间当敲错的兜底
+    let mut dictionary = String::from(concat!(
+        "你好\tni hao\t9000\n你会\tni hui\t9000\n",
+        "霓虹\tni hong\t8000\n你喝\tni he\t100\n",
+    ));
+    for (i, c) in "你尼妮拟泥倪逆腻呢霓匿溺昵".chars().enumerate() {
+        dictionary.push_str(&format!("{c}\tni\t{}\n", 9000 - i));
+    }
+    let all = texts_in(&dictionary, "nihao");
+    assert_eq!(all[0], "你好");
+    assert!(position(&all, "你喝") < position(&all, "霓"), "{all:?}");
+    for far in ["你会", "霓虹"] {
+        assert!(position(&all, "昵") < position(&all, far), "{all:?}");
+    }
+}
+
+#[test]
+fn an_abbreviation_with_thousands_of_words_still_offers_the_first_initials_chars() {
+    // `ss` 读得出的两字词多到预选装不下时，首音节的单字仍在几个词之后出现，不被一起砍掉
+    let mut dictionary = String::from("是\tshi\t9000\n说\tshuo\t8000\n");
+    for n in 0..3000 {
+        dictionary.push_str(&format!("森森{n}\tsen sen\t{}\n", 9000 - n % 100));
+    }
+    let all = texts_in(&dictionary, "ss");
+    assert!(all.iter().any(|t| t == "是"), "{all:?}");
+}
+
+#[test]
+fn many_whole_words_still_leave_room_for_single_chars() {
+    // `zhiyi` 读得出五十多个整词：前 6 个之后先给首音节的单字，再接其余整词
+    let mut dictionary = String::from("知\tzhi\t100\n");
+    for (i, c) in "一二三四五六七八九十百千万亿".chars().enumerate() {
+        dictionary.push_str(&format!("之{c}\tzhi yi\t{}\n", 9000 - i));
+    }
+    let all = texts_in(&dictionary, "zhiyi");
+    let first_char = position(&all, "知");
+    assert_eq!(first_char, 6, "{all:?}");
+    assert!(
+        all[first_char + 1..].iter().any(|t| t.starts_with('之')),
+        "{all:?}"
+    );
+}
+
+#[test]
+fn abbreviation_reading_c_h_as_two_initials_commits_every_key() {
+    // #870：`ljchlsg` 的 `ch` 是 成、灰 两个声母，不能当 成 一个音节吃掉而剩下 `lsg`
+    let dictionary =
+        Dictionary::parse("蜡炬成灰泪始干\tla ju cheng hui lei shi gan\t100\n").unwrap();
+    let mut engine = Engine::new(dictionary);
+    engine.set_input("ljchlsg");
+    let idiom = engine
+        .query()
+        .unwrap()
+        .candidates
+        .items
+        .into_iter()
+        .find(|c| c.text == "蜡炬成灰泪始干")
+        .unwrap();
+    assert_eq!(engine.commit(&idiom), "蜡炬成灰泪始干");
+    assert!(engine.composition().is_empty());
+}
+
+/// 零声母简拼：`a` / `e` / `o` 开头的音节可以用韵头的单韵母代表一个键。
+///
+/// 标准简拼规则「零声母的用韵头的单韵母代表，`a` 代表 a、ai、an、ang、ao」。
+/// 少了这条，`aquan` 只能切出 `a` + `quan`（啊全），切不出 `an` + `quan`（安全）。
+#[test]
+fn zero_initial_single_key_stands_for_a_syllable() {
+    let _abbreviation = Abbreviation::on();
+    // 词频按真实相对关系写：「安全」远高于「啊全」，所以它该是首选
+    let dictionary = concat!(
+        "安全\tan quan\t9000\n",
+        "啊全\ta quan\t300\n",
+        "爱情\tai qing\t8000\n",
+        "安稳\tan wen\t6000\n",
+        "昂扬\tang yang\t5000\n",
+        "额外\te wai\t6000\n",
+        "恩爱\ten ai\t4000\n",
+        "偶尔\tou er\t5000\n",
+        "耳朵\ter duo\t6000\n",
+        "欧洲\tou zhou\t6000\n",
+        "偶然\tou ran\t6000\n",
+        "奥秘\tao mi\t5000\n",
+        "啊\ta\t2000\n",
+        "阿\ta\t1900\n",
+        "爱\tai\t3000\n",
+        "安\tan\t3000\n",
+        "昂\tang\t2000\n",
+        "奥\tao\t2500\n",
+        "哦\to\t2000\n",
+        "俄\te\t2000\n",
+    );
+
+    // `a` 当 `an`：`aquan` 该出「安全」，而且排在「啊全」前面
+    let aq = texts_in(dictionary, "aquan");
+    assert_eq!(aq[0], "安全", "aquan = {aq:?}");
+    assert!(
+        aq.iter().position(|w| w == "啊全") > Some(0),
+        "安全该排在啊全前面: {aq:?}"
+    );
+
+    // `aqvan`：v 当 ü，`qvan` 归一成 `quan`
+    assert_eq!(texts_in(dictionary, "aqvan")[0], "安全");
+
+    // 三族各来一个
+    assert!(texts_in(dictionary, "aq").contains(&"爱情".to_owned()));
+    assert!(texts_in(dictionary, "aw").contains(&"安稳".to_owned()));
+    assert!(texts_in(dictionary, "ay").contains(&"昂扬".to_owned()));
+    assert!(texts_in(dictionary, "ew").contains(&"额外".to_owned()));
+    assert!(texts_in(dictionary, "ea").contains(&"恩爱".to_owned()));
+    assert!(texts_in(dictionary, "ed").contains(&"耳朵".to_owned()));
+    assert!(texts_in(dictionary, "oz").contains(&"欧洲".to_owned()));
+    assert!(texts_in(dictionary, "or").contains(&"偶然".to_owned()));
+
+    // `ao` / `ou` 整段就是音节本身（`ao` + `m`、`ou` + `e`），不是切成两个单字母
+    assert!(texts_in(dictionary, "aom").contains(&"奥秘".to_owned()));
+    assert!(texts_in(dictionary, "oe").contains(&"偶尔".to_owned()));
+}
+
+/// 词尾的单字母不展开成零声母音节。
+///
+/// `xia` 的 `a` 就是「啊」，不该额外产 `xi` + `a(an)` = `xian` 把「先 / 想」挤出首位。
+#[test]
+fn trailing_single_letter_is_not_expanded() {
+    let _abbreviation = Abbreviation::on();
+    let dictionary = concat!(
+        "下\txia\t9000\n",
+        "先\txian\t8000\n",
+        "想\txiang\t7000\n",
+        "啊\ta\t2000\n",
+    );
+    // `xia` 只该按 `xia` 一个音节读：下 / 先 / 想 都在，且「下」在前
+    let all = texts_in(dictionary, "xia");
+    assert_eq!(all[0], "下", "{all:?}");
+    assert!(all.contains(&"先".to_owned()), "{all:?}");
+}
+
+/// 零声母简拼只作用于全拼。
+///
+/// 双拼下 `a` 是「啊」那个键、`q` 是 `iu` 之类的韵母键，小鹤的 `an` 是 `j`；
+/// 把 `a` 当成「an / ai / ang」的简拼会把正常的双拼串读错。
+/// 注音同理（键位完全另一套）。
+#[test]
+fn zero_initial_abbreviation_does_not_touch_shuangpin_or_zhuyin() {
+    let _abbreviation = Abbreviation::on();
+    // 小鹤双拼：`an` 的键是 `j`，`quan` 是 `qm`。`aj` 是 a + an 两键，合法。
+    // 全拼的零声母简拼会给 `a` 加上 implied（ai / an / ang / ao），双拼下不该有。
+    let mut xiaohe = xiaohe();
+    xiaohe.set_input("aj");
+    let shuangpin = xiaohe.query().unwrap();
+    // 双拼解出的音节不会出现 `an` / `ang` 这种由单键 `a` 代表的东西
+    for segmentation in &shuangpin.segmentations {
+        for syllable in &segmentation.syllables {
+            assert!(
+                syllable.implied.is_none(),
+                "双拼里不该出现零声母简拼的 implied：{:?}",
+                segmentation
+            );
+        }
+    }
+
+    // 注音：键位是 ㄅㄆㄇ 那一套，`a` 根本不是合法键位，同样不产生 implied
+    let mut zhuyin_mode = engine();
+    zhuyin_mode.set_zhuyin_mode(true);
+    zhuyin_mode.set_input("j4"); // ㄨˋ → wu
+    if let Ok(query) = zhuyin_mode.query() {
+        for segmentation in &query.segmentations {
+            for syllable in &segmentation.syllables {
+                assert!(
+                    syllable.implied.is_none(),
+                    "注音里不该出现零声母简拼的 implied：{:?}",
+                    segmentation
+                );
+            }
+        }
+    }
+}
+
+/// 全拼下才会产生 implied —— 与上一条对照。
+#[test]
+fn zero_initial_abbreviation_applies_to_full_pinyin_only() {
+    let _abbreviation = Abbreviation::on();
+    let mut engine = engine();
+    engine.set_input("aquan");
+    let query = engine.query().unwrap();
+    let has_implied = query.segmentations.iter().any(|segmentation| {
+        segmentation
+            .syllables
+            .iter()
+            .any(|syllable| syllable.implied.is_some())
+    });
+    assert!(has_implied, "全拼下 aquan 该有一条切分带 implied");
+}
+
+/// 整段全拼切得通时，简写切分不带头的词不能把它挤下去。
+///
+/// 评审给的那几条里最典型的是 `rengemianju`：`e` 本来就切得通（`e mian ju`），
+/// 又额外产一条 `e` 当 `eng` 的简写切分，两条一样长一起进候选，词频就把「人格面具」
+/// 挤成了「仍恩面具」。现在简写切分排在同长度的完整切分后面。
+#[test]
+fn a_full_pinyin_segmentation_outranks_an_equal_length_abbreviation() {
+    let _abbreviation = Abbreviation::on();
+    let dictionary = concat!(
+        "人格面具\treng e mian ju\t9000\n",
+        "仍恩面具\treng en mian ju\t1000\n",
+    );
+    let words = texts_in(dictionary, "rengemianju");
+    assert_eq!(words[0], "人格面具", "rengemianju = {words:?}");
+}
+
+/// `a` 后面接不上完整音节时才当成零声母简写（`aquan`），接得上就照全拼读。
+///
+/// `xia` 的 `a` 是「啊」本身，不该再产一条 `a` 当 `an` 的切分把「先 / 想」挤上去；
+/// `aquan` 里 `a` 后面是 `q`，完整音节走不通，才落到简写那条路。
+#[test]
+fn a_letter_that_is_already_that_syllable_is_not_treated_as_an_abbreviation() {
+    let _abbreviation = Abbreviation::on();
+    let dictionary = concat!("啊\ta\t2000\n", "安\tan\t6000\n", "全\tquan\t5000\n",);
+    // `a` 就是 `a` 这个音节，不该被标成 implied
+    let mut engine = Engine::new(Dictionary::parse(dictionary).unwrap());
+    engine.set_input("aquan");
+    let query = engine.query().unwrap();
+    let plain_a = query.segmentations.iter().any(|segmentation| {
+        segmentation
+            .syllables
+            .first()
+            .is_some_and(|first| first.text == "a" && first.implied.is_none())
+    });
+    assert!(
+        plain_a,
+        "aquan 该有一条把 a 当 a 本身的切分：{:?}",
+        query.segmentations
+    );
+}
+
+/// 开关缺省关：没打开时 `aquan` 与不带这个功能时完全一样（啊全，不是安全）。
+#[test]
+fn zero_initial_abbreviation_is_off_by_default() {
+    let dictionary = concat!("安全\tan quan\t9000\n", "啊全\ta quan\t300\n");
+    let words = texts_in(dictionary, "aquan");
+    assert_eq!(words[0], "啊全", "缺省关时按原样切：{words:?}");
+    assert!(!words.contains(&"安全".to_owned()), "{words:?}");
+}
+
+/// 用户自己用隔音符封出来的那一段也能当零声母简写：`e'liao` 的 `e` 是 `er`（饵料）。
+///
+/// 这时不给整句候选 —— 简写本来就是「要一个词」，用 `e` 拼整句净出「嗯聊」这类东西，
+/// 还会把 饵料 挤到第二。
+#[test]
+fn a_separated_single_letter_is_read_as_its_zero_initial_syllable() {
+    let _abbreviation = Abbreviation::on();
+    let dictionary = concat!(
+        "饵料\ter liao\t6000\n",
+        "饿殍\te piao\t500\n",
+        "嗯\ten\t8000\n",
+        "聊\tliao\t9000\n",
+        "而\ter\t7000\n",
+    );
+    let words = texts_in(dictionary, "e'liao");
+    assert_eq!(words[0], "饵料", "e'liao = {words:?}");
+    // 整句「嗯聊」不该出现
+    let mut engine = Engine::new(Dictionary::parse(dictionary).unwrap());
+    engine.set_input("e'liao");
+    let all: Vec<String> = engine
+        .query()
+        .unwrap()
+        .candidates
+        .items
+        .into_iter()
+        .map(|c| c.text)
+        .collect();
+    assert!(
+        !all.contains(&"嗯聊".to_owned()),
+        "简写输入不给整句：{all:?}"
+    );
+}
+
+/// 单打 `sj` 时缺省词在前；打开 `[general] calendar_shortcuts_first` 之后整组时间写法才压到前面。
+#[test]
+fn calendar_group_goes_first_only_when_the_option_is_on() {
+    // 自带几个 `sj` 能打出来的词：样例词库里没有它们，整组写法会把整页占满
+    let words = "手机\tshou ji\t9000\n时间\tshi jian\t8000\n世界\tshi jie\t7000\n";
+    let mut engine = Engine::new(Dictionary::parse(words).unwrap());
+    let texts = |engine: &Engine| {
+        engine
+            .query()
+            .unwrap()
+            .candidates
+            .items
+            .into_iter()
+            .map(|candidate| candidate.text)
+            .collect::<Vec<_>>()
+    };
+
+    engine.set_input("sj");
+    let default_order = texts(&engine);
+    assert!(
+        default_order.iter().take(3).any(|text| text == "手机"),
+        "缺省词在前，整组不抢位置：{default_order:?}"
+    );
+
+    engine.set_calendar_shortcuts_first(true);
+    engine.set_input("sj");
+    let grouped = texts(&engine);
+    assert!(
+        grouped
+            .iter()
+            .take(3)
+            .any(|text| text.contains('-') || text.contains(':')),
+        "打开之后整组排在最前：{grouped:?}"
+    );
+}
+
+#[test]
+fn pure_abbreviation_digraph_initials_compete_fairly_with_split_initials() {
+    // 纯简拼里 zh / ch / sh 与 z+h / c+h / s+h 都是纯声母切分，不拿音节数硬压词频
+    let dict = concat!(
+        "是\tshi\t90000\n",
+        "上海\tshang hai\t60000\n",
+        "生僻\tsheng pi\t10\n",
+        "眎\tshi\t5\n",
+        "什么时候\tshen me shi hou\t80000\n",
+        "什么事\tshen me shi\t50000\n",
+        "不在乎\tbu zai hu\t70000\n",
+        "不着\tbu zhao\t30000\n",
+    );
+    let all = texts_in(dict, "sh");
+    assert_eq!(all[0], "是", "{all:?}");
+    assert!(
+        position(&all, "上海") < position(&all, "眎"),
+        "高频双字词 上海 应排在生僻单字 眎 前面：{all:?}"
+    );
+    assert_eq!(texts_in(dict, "smsh")[0], "什么时候");
+    assert_eq!(texts_in(dict, "bzh")[0], "不在乎");
+}
+
+#[test]
+fn pure_abbreviation_sentence_splits_digraph_initials_via_lattice_and_consumes_all_keys() {
+    // wxqsh 既可读成 w x q sh，也可拆成 w x q s h（我想去上海）；整句经 DAG 搜索且上屏消耗全部按键
+    let dict = concat!(
+        "我想\two xiang\t90000\n",
+        "去\tqu\t80000\n",
+        "上海\tshang hai\t85000\n",
+        "其实\tqi shi\t40000\n",
+        "我\two\t95000\n",
+        "想\txiang\t50000\n",
+        "上\tshang\t60000\n",
+        "海\thai\t30000\n",
+    );
+    let mut engine = Engine::new(Dictionary::parse(dict).unwrap());
+    engine.set_input("wxqsh");
+    let query = engine.query().unwrap();
+    let candidate = query
+        .candidates
+        .items
+        .iter()
+        .find(|c| c.text == "我想去上海")
+        .cloned()
+        .expect("wxqsh 应产出整句 我想去上海");
+    assert_eq!(candidate.kind, CandidateKind::Sentence);
+    assert_eq!(engine.commit(&candidate), "我想去上海");
+    assert!(engine.composition().is_empty());
+}
+
+#[test]
+fn half_typed_mixed_abbreviation_word_is_not_overridden_by_all_single_char_sentence() {
+    // `bzhida` 差最后一字母 `o`，词级已按末音节前缀命中主词库整词 不知道，
+    // 整句只凑得出全单字碎片（北 + 至 + 大）时不应抢到 不知道 前面
+    let dict = concat!(
+        "不知道\tbu zhi dao\t900000\n",
+        "北\tbei\t500000\n",
+        "至\tzhi\t400000\n",
+        "大\tda\t800000\n",
+    );
+    let mut engine = Engine::new(Dictionary::parse(dict).unwrap());
+    engine.set_spelling_correction(false);
+    engine.set_input("bzhida");
+    let all = texts_of(&engine);
+    assert_eq!(all[0], "不知道", "{all:?}");
+    assert!(
+        !all.contains(&"北至大".to_owned()),
+        "全单字碎片不应压过词级整词：{all:?}"
+    );
+}
+
 fn yiban_texts(strict: bool) -> Vec<String> {
     let dictionary = Dictionary::parse(
         "一般\tyi ban\t60000\n一边\tyi bian\t14000\n一把\tyi ba\t12000\n一部\tyi bu\t16000\n以便\tyi bian\t3900\n一\tyi\t900000\n",
@@ -596,109 +1136,4 @@ fn strict_match_keeps_prefix_words_while_the_input_is_unfinished() {
         .map(|c| c.text)
         .collect();
     assert!(texts.contains(&"我想".to_owned()), "{texts:?}");
-}
-
-#[test]
-fn adaptive_learning_defaults_on_and_can_be_switched() {
-    let mut engine = engine();
-    assert!(engine.adaptive_learning());
-    engine.set_adaptive_learning(false);
-    assert!(!engine.adaptive_learning());
-    engine.set_adaptive_learning(true);
-    assert!(engine.adaptive_learning());
-}
-
-/// `youshuo` 下 又说 选过 `chosen` 次的桩；`fresh` 是其中自启用自适应学习以来的次数。
-struct SpokenLearner {
-    chosen: u32,
-    fresh: u32,
-}
-
-impl Learner for SpokenLearner {
-    fn record(&mut self, _candidate: &Candidate) {}
-
-    fn weight(&self, _text: &str) -> u32 {
-        0
-    }
-
-    fn choice_weight(&self, input: &str, text: &str) -> u32 {
-        if input == "youshuo" && text == "又说" {
-            self.chosen
-        } else {
-            0
-        }
-    }
-
-    fn choice_stats(&self, input: &str, text: &str) -> ChoiceStats {
-        if input == "youshuo" && text == "又说" {
-            ChoiceStats {
-                count: self.chosen,
-                recent: 0.0,
-                fresh: self.fresh,
-            }
-        } else {
-            ChoiceStats::default()
-        }
-    }
-}
-
-const YOUSHUO: &str = "有\tyou\t100000\n说\tshuo\t100000\n又说\tyou shuo\t100\n";
-
-fn youshuo(chosen: u32, fresh: u32) -> Vec<(String, CandidateKind)> {
-    let mut engine = Engine::new(Dictionary::parse(YOUSHUO).unwrap())
-        .with_learner(Box::new(SpokenLearner { chosen, fresh }));
-    engine.set_input("youshuo");
-    engine
-        .query()
-        .unwrap()
-        .candidates
-        .items
-        .into_iter()
-        .map(|c| (c.text, c.kind))
-        .collect()
-}
-
-#[test]
-fn sentence_stays_first_when_the_word_was_never_chosen() {
-    let items = youshuo(0, 0);
-    assert_eq!(
-        items[0],
-        ("有说".to_owned(), CandidateKind::Sentence),
-        "{items:?}"
-    );
-}
-
-#[test]
-fn sentence_yields_to_a_word_the_user_has_chosen() {
-    let items = youshuo(4, 4);
-    assert_eq!(items[0].0, "又说", "{items:?}");
-    assert_eq!(
-        items[1],
-        ("有说".to_owned(), CandidateKind::Sentence),
-        "{items:?}"
-    );
-}
-
-#[test]
-fn sentence_yields_only_when_adaptive_is_on() {
-    let mut engine =
-        Engine::new(Dictionary::parse(YOUSHUO).unwrap()).with_learner(Box::new(SpokenLearner {
-            chosen: 4,
-            fresh: 4,
-        }));
-    engine.set_adaptive_learning(false);
-    engine.set_input("youshuo");
-    let items = engine.query().unwrap().candidates.items;
-    assert_eq!(items[0].kind, CandidateKind::Sentence, "{items:?}");
-}
-
-#[test]
-fn sentence_stays_first_for_a_word_chosen_only_before_adaptive_learning() {
-    // 升级前选过 4 次（count 有、fresh 没有）：升级当天候选顺序不变，整句还在最前面
-    let items = youshuo(4, 0);
-    assert_eq!(
-        items[0],
-        ("有说".to_owned(), CandidateKind::Sentence),
-        "{items:?}"
-    );
 }

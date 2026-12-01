@@ -7,6 +7,7 @@ use qingjian_predict::{
     API_USAGE_FILE, ConnectionReport, ConnectionTest, PredictConfig, PredictError,
 };
 
+use crate::i18n::{tr, tr_args};
 use crate::support::Feature;
 
 type Outcome = Result<ConnectionReport, PredictError>;
@@ -27,9 +28,9 @@ impl CloudTest {
     /// 开始测试；当场就失败（没有密钥）时返回那句话。
     pub fn start(&mut self, config: &PredictConfig, waker: Option<Waker>) -> Result<(), String> {
         // 测试连接也是一次真请求，记进统计页的云服务用量
-        let usage = crate::system::paths::user_dir()
+        let usage = crate::system::paths::user_dirs()
             .filter(|_| Feature::ApiUsage.here())
-            .map(|dir| dir.join(API_USAGE_FILE));
+            .map(|dirs| dirs.records().join(API_USAGE_FILE));
         let test =
             ConnectionTest::start_with_usage(config, usage).map_err(|error| describe(&error))?;
         self.running = true;
@@ -51,28 +52,26 @@ impl CloudTest {
         let outcome = self.result.lock().ok()?.take()?;
         self.running = false;
         Some(match outcome {
-            Ok(report) => format!(
-                "连接正常：{} 在 {} ms 内回复",
-                report.model,
-                report.elapsed.as_millis()
+            Ok(report) => tr_args(
+                "cloud_test.ok",
+                &[
+                    ("model", &report.model),
+                    ("ms", &report.elapsed.as_millis()),
+                ],
             ),
-            Err(error) => format!("连接失败：{}", describe(&error)),
+            Err(error) => tr_args("cloud_test.failed", &[("error", &describe(&error))]),
         })
     }
 }
 
 fn describe(error: &PredictError) -> String {
     match error {
-        PredictError::MissingApiKey(_) => "还没有填 API 密钥".to_owned(),
-        PredictError::Timeout(ms) => {
-            format!("{ms} ms 内没有回复，检查网络或代理：输入法不读终端里的代理变量")
-        }
-        PredictError::EmptyReply => "接口通了但没有返回正文，检查模型名".to_owned(),
-        PredictError::BudgetExhausted => {
-            "接口通了但正文是空的：模型开着思考，把输出额度用光了".to_owned()
-        }
-        PredictError::Encode(error) => format!("请求编码失败：{error}"),
-        PredictError::Runtime(error) => format!("起不了后台线程：{error}"),
-        PredictError::Api(error) => format!("请求失败：{error}"),
+        PredictError::MissingApiKey(_) => tr("cloud_test.no_key").to_owned(),
+        PredictError::Timeout(ms) => tr_args("cloud_test.timeout", &[("ms", ms)]),
+        PredictError::EmptyReply => tr("cloud_test.empty").to_owned(),
+        PredictError::BudgetExhausted => tr("cloud_test.budget").to_owned(),
+        PredictError::Encode(error) => tr_args("cloud_test.encode", &[("error", error)]),
+        PredictError::Runtime(error) => tr_args("cloud_test.runtime", &[("error", error)]),
+        PredictError::Api(error) => tr_args("cloud_test.api", &[("error", error)]),
     }
 }

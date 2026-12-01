@@ -32,7 +32,7 @@ The simplest approach is to start from a built-in theme and change a few colours
 ```
 
 - `theme.json` can contain comments (`//` to the end of the line, or `/* … */`), and a trailing comma after the last item of an object or list is fine.
-- `extends` names the base theme: `qingjian` (青简绿), `system-blue` (系统蓝), `wechat` (微信绿), `sakura` (樱花), `dafeiyu` (大肥鱼), `miku` (初音未来) or `bocchi` (波奇酱). Anything you don't write is taken from the base theme, and the base theme's images don't need to be copied into your folder. Without `extends`, 青简绿 is the base.
+- `extends` names the base theme: `qingjian` (青简绿), `system-blue` (系统蓝), `wechat` (微信绿), `sujian` (素笺), `glass` (玻璃), `slate` (墨岩), `sakura` (樱花), `dafeiyu` (大肥鱼), `miku` (初音未来) or `bocchi` (波奇酱). Anything you don't write is taken from the base theme, and the base theme's images don't need to be copied into your folder. Without `extends`, 青简绿 is the base.
 - `meta.id` must be the same as the folder name, can't be the same as a built-in theme, and can't be `system`, `light` or `dark`; `meta.name` is the name shown in the theme list.
 - Colours are written as `#rrggbb`, or `#rrggbbaa` with opacity; written as `{ "light": …, "dark": … }`, the light and dark appearances each use one.
 
@@ -48,6 +48,7 @@ Colours you can change:
 | `fresh` | Glosses of new words |
 | `cloud` | Cloud candidates and the cloud icon |
 | `hl_text`, `hl_gloss`, `hl_faint`, `hl_fresh`, `hl_cloud` | The matching colours within the highlighted row |
+| `kb_board`, `kb_function`, `kb_brand` | The phone keyboard's background, function keys and Enter key (worked out from `surface` and `accent` if not given) |
 
 ## Gradients and images
 
@@ -98,7 +99,7 @@ Parts such as the window and the highlight can have drop shadows (`drop-shadow`)
 
 Weights are `light`, `regular`, `medium`, `semibold`, `bold`, or a number from 100 to 900. If the system font doesn't have a given weight, the nearest one is used.
 
-When 候选字号 (Candidate size) or 译文字号 (Gloss size) is changed in Settings, it overrides the theme's `candidate` and `annotation` sizes, and line heights scale in proportion; `index`, `preedit` and table row heights scale along with the candidate size so that rows line up. Cells in a table row are aligned automatically on the text baseline, so themes don't need to adjust margins for different sizes. The floating status bar scales as a whole in proportion to the candidate size, which themes don't need to handle. Other styles you name yourself in the theme aren't affected.
+When 候选字号 (Candidate size) or 译文字号 (Gloss size) is changed in Settings, it overrides the theme's `candidate` and `annotation` sizes, and line heights scale in proportion; `index`, `preedit` and table row heights scale along with the candidate size so that rows line up. Cells in a table row are aligned automatically on the text baseline, so themes don't need to adjust margins for different sizes. The floating status bar scales as a whole in proportion to the candidate size, which themes don't need to handle. Other styles you name yourself in the theme aren't affected. When 候选字粗细 (Candidate text weight) is set, only the `candidate` style's weight changes; nodes that set their own `weight` keep it.
 
 ## Fonts and italics
 
@@ -115,6 +116,7 @@ Each kind of text can use a different font, written as `family`; italics are `"s
 ```
 
 - `family` is one font name, or several in order, of which the first installed one is used. `system` means the font chosen under 设置 → 外观 → 字体 (Settings → Appearance → Font) (the system font if none is chosen); it's also used when none of the fonts are installed.
+- When the user picks a font in Settings, it replaces the `family` under `text` and the `family` on `candidate`, `annotation`, `index` and `preedit`; other styles (taglines, decorations) keep what the theme wrote.
 - Write the font family name, the English name shown in the system's font list, such as `Songti SC`, `Microsoft YaHei` or `Georgia`. macOS and Windows have different fonts, so list names for both if it should look good on both.
 - Characters a font doesn't have (such as Chinese characters in an English font) are filled in from the system font automatically.
 - If a font has no italic, the regular style is slanted instead; that's also how italics for Chinese characters are produced.
@@ -181,6 +183,39 @@ use `when` so that only one of two texts appears, and `"bind": "mode.scheme"` fo
 - `mode.english`: English mode; `mode.traditional`: Traditional output; `mode.full_width`: full-width punctuation. A leading `!` means "not".
 - `mode.scheme` is the scheme name, such as 全拼, 小鹤双拼 or 五笔（86） + 全拼; in `when` it means "there is a scheme name".
 - These nodes go in the window's `children`; `children` has to be written out in full (writing only the new nodes replaces the original contents entirely), so copy one from a built-in theme's `theme.json` and edit it.
+
+## Frosted glass
+
+To let the window show what's behind it like the system's popovers, add `material` at the top level:
+
+```json
+"material": { "kind": "glass" }
+```
+
+- `kind`: `glass` is the glass effect of macOS 26 and later, replaced by frosted glass on earlier versions; `blur` is frosted glass.
+- `appearance`: for `glass` the default is `auto`: the glass turns darker or lighter with what's behind it and the text switches to the theme's light or dark colors to match, so write both `light` and `dark` in `variables`;
+  with `system`, the text follows the system's light or dark mode and the glass becomes frosted glass, since the new glass changes color on its own. For `blur` the default is `system`. A theme that locks its appearance in `meta` always uses that appearance.
+- With it, the system draws the window's `fill` and shadow. To lay a color over the material, write a translucent color such as `"tint": "#ffffff33"`.
+- On Windows 11 both `glass` and `blur` are the system's acrylic frosted glass: the text follows the system's light or dark mode rather than what's behind the window; the corner radius is fixed to the system's window corners instead of the theme's `radius`, and the system draws the shadow too. Decorations that stick out of the window also get the frosted glass under them, so don't combine them with `material`.
+- On Windows 10, with the system's Transparency effects turned off, and in generated previews, the window's `fill` and shadow are drawn as before, so keep `fill` an opaque color.
+
+## Page arrows
+
+To make the arrows beside the page number clickable, give the node an `action`: `previous_page` or `next_page`. On a frame, the whole frame and everything in it can be clicked;
+small arrows don't need to be enlarged, since the clickable area reaches a little beyond them. The side that can't turn any further can be drawn fainter with the conditions `page.previous` (there is an earlier page) and `page.next` (there is a later page):
+
+```json
+{ "type": "frame", "when": "page", "gap": 3, "children": [
+  { "type": "icon", "icon": "chevron-left", "size": 9, "height": 14, "action": "previous_page",
+    "color": { "if": "page.previous", "then": "@faint", "else": "@dim" } },
+  { "type": "text", "bind": "page", "font": "index", "color": "@faint" },
+  { "type": "icon", "icon": "chevron-right", "size": 9, "height": 14, "action": "next_page",
+    "color": { "if": "page.next", "then": "@faint", "else": "@dim" } }
+] }
+```
+
+- `chevron-left` and `chevron-right` are built-in arrow icons that take their color from `color`. For arrows drawn with images, put `action` on the frame that holds the image.
+- Images can't change color, so to fade one write it twice: once with `"when": "page.previous"` and once with `"when": "!page.previous", "opacity": 0.4`.
 
 ## Floating status bar (Windows)
 

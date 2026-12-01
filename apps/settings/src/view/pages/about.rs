@@ -6,54 +6,31 @@ use bamboo_slip::taffy::{
     AlignItems, Dimension, FlexDirection, LengthPercentage, NodeId, Rect, Size, Style,
 };
 use bamboo_slip::{
-    BoxPaint, Button, Fill, FontSpec, FontWeight, RenderError, SettingRow, TextStyle, Ui, Visual,
-    group, paragraph, section_title,
+    BoxPaint, Button, Fill, FontSpec, FontWeight, Look, RenderError, SettingRow, TextStyle, Ui,
+    Visual, group, paragraph, section_title,
 };
 use qingjian_platform::UpdateChannel;
 
+use crate::i18n::{tr, tr_args};
+use crate::jobs::update_check::version_label;
 use crate::message::Message;
 use crate::system::action::Action;
 use crate::view::Page;
 use crate::view::parts::actions::{actions, with_notice};
 use crate::view::parts::controls::{choice, toggle_info};
 
-const LICENSE: &str = "自由软件，GPL-3.0-or-later 许可证：可以自由使用、修改与再分发，修改后分发须同样开源。官方渠道免费。";
-
-/// 随包数据的来源与许可（与旧设置程序「关于」页一致）。
+/// 随包数据的来源与许可（与旧设置程序「关于」页一致）：（标题, 正文）的文案键。
 const SOURCES: [(&str, &str); 9] = [
-    (
-        "词库",
-        "通用规范汉字表；现代汉语常用词表（liuxilu 校对版）；THUOCL（清华大学自然语言处理实验室，MIT）；读音取自 Unihan（Unicode License v3）。",
-    ),
-    (
-        "语言模型",
-        "中文维基百科（CC BY-SA 4.0）与 LCCC（清华大学 CoAI，MIT）语料统计。",
-    ),
-    ("释义表", "由大语言模型（DeepSeek）生成，青简自建。"),
-    ("emoji", "Unicode CLDR annotations（Unicode License v3）。"),
-    (
-        "英文词表",
-        "ESDB / SCOWL（© Kevin Atkinson，按其许可保留版权声明）；CSpell 词典（MIT）。",
-    ),
-    (
-        "词汇等级",
-        "The CEFR-J Wordlist Version 1.5（Yukio Tono，Tokyo University of Foreign Studies，cefr-j.org）；Octanove Vocabulary Profile C1/C2（CC BY-SA 4.0）；JLPT 词表（tanos.co.uk，CC BY；经 elzup/jlpt-word-list 整理，MIT）。",
-    ),
-    (
-        "五笔码表",
-        "86 五笔极点码表（sxjudya/rime-wubi86-jidian，Apache-2.0）；编码来自上游，词频由青简词库按词面回填。",
-    ),
-    (
-        "拆字表",
-        "開放詞典網漢語拆字字典（kaifangcidian.com，CC BY 3.0）；按部件读音重新编排，读音取自青简词库。",
-    ),
-    (
-        "笔画码表",
-        "CNS11643 全字庫筆順資料（數位發展部，政府資料開放授權條款第 1 版 / OFL-1.1）；大陆笔顺按通用规范字表校正。",
-    ),
+    ("about.source_dictionary", "about.source_dictionary_text"),
+    ("about.source_lm", "about.source_lm_text"),
+    ("about.source_glossary", "about.source_glossary_text"),
+    ("about.source_emoji", "about.source_emoji_text"),
+    ("about.source_english", "about.source_english_text"),
+    ("about.source_levels", "about.source_levels_text"),
+    ("about.source_wubi", "about.source_wubi_text"),
+    ("about.source_chaizi", "about.source_chaizi_text"),
+    ("about.source_stroke", "about.source_stroke_text"),
 ];
-
-const PRIVACY: &str = "青简不上传任何数据。开着「自动检查更新」时每天向官网读一次版本列表，请求不带任何标识。开着云联想或翻译时，光标附近的文字与拼音会发给你在「云服务」页填的 AI 服务商的服务器，不经过作者。输入日志只写在这台电脑上，可以在「高级」页关掉或清空。";
 
 pub fn about(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderError> {
     let theme = &page.theme;
@@ -71,9 +48,9 @@ pub fn about(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderErr
     )?;
     let running = page.settings.update.running();
     let check = Button::new(if running {
-        "正在检查…"
+        tr("about.checking")
     } else {
-        "立即检查"
+        tr("about.check_now")
     })
     .disabled(running)
     .build(ui, theme, "check-update", Message::CheckUpdate)?;
@@ -81,72 +58,84 @@ pub fn about(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderErr
         toggle_info(
             ui,
             page,
-            "自动检查更新",
-            Some("有新版时提示，不自动安装"),
+            tr("about.auto_check"),
+            Some(tr("about.auto_check_info")),
             ("update", "check"),
             update.check,
             false,
         )?,
-        SettingRow::new("渠道")
-            .info("测试版会更早收到新功能")
+        SettingRow::new(tr("about.channel"))
+            .info(tr("about.channel_info"))
             .control(channel)
             .build(ui, theme)?,
         with_notice(
             ui,
             page,
-            SettingRow::new("检查更新").control(check),
+            SettingRow::new(tr("about.check_update")).control(check),
             "update",
         )?,
     ];
     if let Some(found) = page.settings.update.available(update) {
-        let title = format!("新版本 {}", found.version);
-        let download = Button::new("下载").primary().build(
+        let title = tr_args("about.new_version", &[("version", &found.version)]);
+        let download = Button::new(tr("about.download")).primary().build(
             ui,
             theme,
             "download",
             Message::Run(Action::OpenDownload),
         )?;
-        rows.push(SettingRow::new(&title).control(download).build(ui, theme)?);
+        // 竹青把更新日志前几条另起一行；两种原生外观照系统设置，前三条写在这一行标题下面当说明
+        let native = theme.look != Look::Plain;
         let notes = found
             .notes
             .iter()
-            .take(6)
-            .cloned()
+            .take(if native { 3 } else { 6 })
+            .map(|line| plain_note(line))
             .collect::<Vec<_>>()
             .join("\n");
-        if !notes.is_empty() {
-            rows.push(note(ui, page, None, &notes)?);
+        let row = SettingRow::new(&title).control(download);
+        if native {
+            let row = if notes.is_empty() {
+                row
+            } else {
+                row.detail(&notes)
+            };
+            rows.push(row.build(ui, theme)?);
+        } else {
+            rows.push(row.build(ui, theme)?);
+            if !notes.is_empty() {
+                rows.push(note(ui, page, None, &notes)?);
+            }
         }
     }
-    out.push(section_title(ui, theme, "更新")?);
+    out.push(section_title(ui, theme, tr("about.section_update"))?);
     out.push(group(ui, theme, &rows)?);
 
-    out.push(section_title(ui, theme, "许可")?);
-    let license = note(ui, page, None, LICENSE)?;
+    out.push(section_title(ui, theme, tr("about.section_license"))?);
+    let license = note(ui, page, None, tr("about.license"))?;
     out.push(group(ui, theme, &[license])?);
 
     let open = page.settings.sources_open;
-    let toggle_button = Button::new(if open { "收起" } else { "展开" }).build(
-        ui,
-        theme,
-        "sources",
-        Message::ToggleSources,
-    )?;
+    let toggle_button = Button::new(if open {
+        tr("about.collapse")
+    } else {
+        tr("about.expand")
+    })
+    .build(ui, theme, "sources", Message::ToggleSources)?;
     let mut rows = vec![
-        SettingRow::new("词库、模型、词表与码表")
+        SettingRow::new(tr("about.sources"))
             .control(toggle_button)
             .build(ui, theme)?,
     ];
     if open {
         for (title, text) in SOURCES {
-            rows.push(note(ui, page, Some(title), text)?);
+            rows.push(note(ui, page, Some(tr(title)), tr(text))?);
         }
     }
-    out.push(section_title(ui, theme, "数据来源")?);
+    out.push(section_title(ui, theme, tr("about.section_sources"))?);
     out.push(group(ui, theme, &rows)?);
 
-    out.push(section_title(ui, theme, "隐私")?);
-    let privacy = note(ui, page, None, PRIVACY)?;
+    out.push(section_title(ui, theme, tr("about.section_privacy"))?);
+    let privacy = note(ui, page, None, tr("about.privacy"))?;
     out.push(group(ui, theme, &[privacy])?);
     Ok(out)
 }
@@ -186,7 +175,7 @@ fn header(ui: &mut Ui<Message>, page: &Page) -> Result<NodeId, RenderError> {
     let name = ui.scene().node(
         Style::default(),
         Visual::Text {
-            text: "青简".to_owned(),
+            text: tr("common.app_name").to_owned(),
             style: TextStyle::new(font.scaled(page.scale), 22.0, theme.colors.text, 1.0),
         },
         &[],
@@ -194,7 +183,7 @@ fn header(ui: &mut Ui<Message>, page: &Page) -> Result<NodeId, RenderError> {
     let version = ui.scene().node(
         Style::default(),
         Visual::Text {
-            text: format!("版本 {}", env!("CARGO_PKG_VERSION")),
+            text: tr_args("about.version", &[("version", &version_label())]),
             style: theme.text(theme.small, 400, theme.colors.secondary),
         },
         &[],
@@ -224,7 +213,7 @@ fn header(ui: &mut Ui<Message>, page: &Page) -> Result<NodeId, RenderError> {
         ui,
         page,
         &[
-            ("官网", Action::OpenWebsite),
+            (tr("about.website"), Action::OpenWebsite),
             ("GitHub", Action::OpenRepository),
         ],
     )?;
@@ -281,4 +270,60 @@ fn note(
         Visual::Group,
         &children,
     )
+}
+
+/// 更新日志的一条是官网与 GitHub 用的行内 Markdown，这里只能画纯文字：去掉加粗和反引号，链接只留文字。
+fn plain_note(markdown: &str) -> String {
+    let mut text = String::with_capacity(markdown.len());
+    let mut rest = markdown;
+    while let Some(c) = rest.chars().next() {
+        if let Some(after) = rest.strip_prefix("**") {
+            rest = after;
+            continue;
+        }
+        if c == '`' {
+            rest = &rest[1..];
+            continue;
+        }
+        if c == '['
+            && let Some(close) = rest.find(']')
+            && rest[close..].starts_with("](")
+            && let Some(end) = rest[close..].find(')')
+        {
+            text.push_str(&rest[1..close]);
+            rest = &rest[close + end + 1..];
+            continue;
+        }
+        text.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plain_note;
+
+    /// 加粗、反引号、链接的记号去掉，文字与 `#123` 这类编号原样留下；反引号里的 `*` 不当加粗。
+    #[test]
+    fn notes_are_shown_without_markdown_marks() {
+        assert_eq!(
+            plain_note("**安全更新**：输入法只认自己这一端（#699）"),
+            "安全更新：输入法只认自己这一端（#699）"
+        );
+        assert_eq!(
+            plain_note("`[apps] english_candidates_off` 里 `*` 结尾的条目"),
+            "[apps] english_candidates_off 里 * 结尾的条目"
+        );
+        assert_eq!(
+            plain_note(
+                "投稿到 [qingjian-themes](https://github.com/qingjian-team/qingjian-themes) 仓库"
+            ),
+            "投稿到 qingjian-themes 仓库"
+        );
+        assert_eq!(
+            plain_note("`[apps]` 和 [说明](https://example.com)"),
+            "[apps] 和 说明"
+        );
+    }
 }

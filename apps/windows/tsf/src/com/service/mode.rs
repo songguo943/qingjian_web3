@@ -29,7 +29,14 @@ impl TextService_Impl {
     /// 自己按开关登记，这里只管激活之后的变化），设置窗口改完不用切走再切回输入法。
     pub(super) fn apply_mode_settings(&self, english_mode: bool, switch_keys: SwitchKeys) {
         let was_enabled = self.mode_state.enabled();
-        self.mode_state.set_settings(english_mode, switch_keys);
+        let third = self
+            .input_settings
+            .get()
+            .map_or(qingjian_platform::ThirdInputMethod::Off, |input| {
+                input.double_shift_input
+            });
+        self.mode_state
+            .set_settings(english_mode, switch_keys, third);
         // 关掉内置英文模式时立刻回中文，别停在一个再也切不回去的英文状态（Server 那份也跟着回中文）。
         if !english_mode && self.mode_state.english() {
             self.mode_state.set_english(false);
@@ -57,6 +64,11 @@ impl TextService_Impl {
     /// 应用 Server 下发的按键行为设置：`OpenSession` 的回包给一次，之后每一拍 `SyncMode` 也都带着。
     /// 值没变就什么都不做，所以设置窗口改完在下一拍（约 320 ms）生效，不用切走再切回输入法。
     pub(super) fn apply_input_settings(&self, input: InputSettings) {
+        // DLL 排查日志开关跟随 Server 的 `[general] log_level = "debug"`，缺省关闭不落盘。
+        crate::com::log::set_enabled(input.tsf_log);
+        // 候选窗画法（字号 / 字重 / 倒排）也只有 Server 知道；系统界面宿主里那扇窗按它重建字体。
+        self.shared
+            .set_candidate_style(crate::com::candidates::Style::from_settings(&input));
         // 获焦可能早于 Activate；与标点键一样，只有登记成功才记住组合，下一拍可补登记。
         self.sync_punctuation_key(input.toggle_punctuation);
         self.sync_traditional_key(input.toggle_traditional);
@@ -80,6 +92,35 @@ impl TextService_Impl {
                         log(&format!("AI 联想快捷键已登记为保留键: {combo}"));
                     }
                     Err(error) => log(&format!("登记 AI 联想快捷键失败: {error}")),
+                }
+            }
+        }
+        // 带 Alt 的组合不会进入普通击键 sink，必须登记成保留键；命中后仍只在组句时接管。
+        let pronounce = input.pronounce.filter(|combo| combo.modifiers.option);
+        if self.pronounce_combo.get() != pronounce
+            && let Some(thread_mgr) = self.thread_mgr.borrow().clone()
+            && let Ok(keystroke) = thread_mgr.cast::<ITfKeystrokeMgr>()
+        {
+            if let Some(combo) = self.pronounce_combo.take() {
+                preserved::unregister(&keystroke, &preserved::GUID_PRONOUNCE, combo);
+            }
+            if let Some(combo) = pronounce {
+                match preserved::register(
+                    &keystroke,
+                    self.client_id.get(),
+                    &preserved::GUID_PRONOUNCE,
+                    combo,
+                    "朗读当前候选（青简）",
+                ) {
+                    Ok(()) => {
+                        self.pronounce_combo.set(Some(combo));
+                        log(&format!("pronounce preserved key registered: {combo}"));
+                    }
+                    Err(error) => {
+                        log(&format!(
+                            "pronounce preserved key registration failed: {error}"
+                        ));
+                    }
                 }
             }
         }
@@ -162,8 +203,14 @@ impl TextService_Impl {
     }
 
     /// 跟上 Server 的全局模式（别的应用切过、点了悬浮状态条）：改状态、刷指示器，不再回报。
-    pub(super) fn adopt_mode(&self, english: bool) {
-        if english != self.mode_state.english() && self.switch_mode(english) {
+    pub(super) fn adopt_mode(&self, english: bool, vietnamese: Option<bool>) {
+        let vietnamese = vietnamese.unwrap_or_else(|| self.mode_state.vietnamese());
+        if (english != self.mode_state.english() || vietnamese != self.mode_state.vietnamese())
+            && self.switch_mode(english)
+        {
+            if vietnamese && self.mode_state.third_enabled() {
+                self.mode_state.set_vietnamese(true);
+            }
             self.refresh_mode_indicator();
         }
     }
@@ -180,7 +227,7 @@ impl TextService_Impl {
                 self.apply_input_settings(reply.input);
                 self.apply_indicator_state(reply.indicator);
                 if let Some(english) = reply.english {
-                    self.adopt_mode(english);
+                    self.adopt_mode(english, reply.vietnamese);
                 }
             }
             Some(Err(error)) => {
@@ -252,6 +299,10 @@ impl TextService_Impl {
             return;
         }
         self.shared.set_foreground(foreground);
+        if !foreground {
+            self.shared.clear_injected_shift();
+            self.shared.set_private(false);
+        }
         // AdviseKeyEventSink 会在 Activate 尚未准备好 thread_mgr 时同步获焦；连接由 Activate 随后补上。
         if foreground && self.thread_mgr.borrow().is_some() {
             self.ensure_connected();
@@ -262,8 +313,9 @@ impl TextService_Impl {
     /// 把用户切出的模式报给 Server，成为全局模式。
     pub(super) fn report_mode(&self) {
         let english = self.mode_state.english();
+        let vietnamese = self.mode_state.vietnamese();
         if let Some(client) = self.engine.borrow_mut().as_mut()
-            && let Err(error) = client.mode_changed(english)
+            && let Err(error) = client.mode_changed(english, vietnamese)
         {
             log(&format!("上报中英模式失败: {error}"));
         }

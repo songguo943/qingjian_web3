@@ -3,6 +3,8 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::protocol::{KeyEvent, KeyModifiers};
+
 use super::modifiers::Modifiers;
 
 /// 修饰键 + 一个字母键的组合，配置里写成 `control+option+t`。
@@ -16,14 +18,68 @@ pub struct KeyCombo {
     pub key: char,
 }
 
+/// 按虚拟键判断快捷键：Server 与 TSF 都用这一份，别各写一套。
+/// 不按平台裁掉：协议类型跨平台编译（见 `protocol` 模块注释），Linux / macOS 上也要编得过。
+impl KeyCombo {
+    /// 配置里的键字符对应的虚拟键：字母 / 数字就是大写 ASCII，`.` 是 `VK_OEM_PERIOD`。
+    /// Ctrl 组合下 `character` 不一定是原字符，所以按虚拟键比。
+    pub fn virtual_key(self) -> u32 {
+        match self.key {
+            '.' => 0xBE,
+            key => key.to_ascii_uppercase() as u32,
+        }
+    }
+
+    /// 按键是否命中这个组合：虚拟键 + 物理修饰键（不含 Caps / 中英模式两个状态位）。
+    pub fn matches(self, event: &KeyEvent) -> bool {
+        event.virtual_key == self.virtual_key()
+            && event.modifiers.chord() == KeyModifiers::from(self.modifiers)
+    }
+}
+
 impl KeyCombo {
     pub const TRADITIONAL_DEFAULT: Self = Self {
         modifiers: Modifiers::SHIFT_CONTROL,
         key: 'f',
     };
 
+    /// Windows 是 Ctrl + Alt + V；macOS 是 ⌘⇧V，剪贴板工具常用这个，⌃⌥ 在 mac 上不顺手。
+    #[cfg(not(target_os = "macos"))]
+    pub const CLIPBOARD_DEFAULT: Self = Self {
+        key: 'v',
+        ..Self::TRANSLATE_DEFAULT
+    };
+
+    #[cfg(target_os = "macos")]
+    pub const CLIPBOARD_DEFAULT: Self = Self {
+        modifiers: Modifiers {
+            option: false,
+            shift: true,
+            control: false,
+            command: true,
+        },
+        key: 'v',
+    };
+
+    /// 单字模式：Ctrl + D，只在组句时拿走。
+    pub const SINGLE_CHARS_DEFAULT: Self = Self {
+        modifiers: Modifiers::CONTROL,
+        key: 'd',
+    };
+
+    /// 按词跳：Ctrl + V，只在组句时拿走（组句中粘贴会粘到拼音后面，用不上）。
+    pub const NEXT_WORD_DEFAULT: Self = Self {
+        modifiers: Modifiers::CONTROL,
+        key: 'v',
+    };
+
     pub const PREDICT_DEFAULT: Self = Self {
         key: 'j',
+        ..Self::TRANSLATE_DEFAULT
+    };
+
+    pub const TRANSLATE_PANEL_DEFAULT: Self = Self {
+        key: 'y',
         ..Self::TRANSLATE_DEFAULT
     };
 

@@ -1,7 +1,7 @@
 <p align="center"><a href="../../README.md">简体中文</a> | <a href="README.zh-Hant.md">繁體中文</a> | <a href="README.en.md">English</a> | <a href="README.ja.md">日本語</a> | <a href="README.es.md">Español</a> | <b>Tiếng Việt</b> | <a href="README.de.md">Deutsch</a></p>
 
 <p align="center">
-  <img src="../../assets/icon/qingjian-mark.svg" alt="Biểu tượng thẻ tre của Qingjian" height="108">
+  <img src="../../assets/icon/qingjian-mark.svg" alt="Biểu tượng Qingjian" height="108">
 </p>
 
 <h1 align="center">青简 Qingjian</h1>
@@ -18,6 +18,11 @@
   <a href="https://qingjian.app/docs/getting-started/install"><img src="https://img.shields.io/badge/Windows-10%2F11-blue?logo=data:image/svg%2bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0wIDBoMTEuNHYxMS40SDB6TTEyLjYgMEgyNHYxMS40SDEyLjZ6TTAgMTIuNmgxMS40VjI0SDB6TTEyLjYgMTIuNkgyNFYyNEgxMi42eiIvPjwvc3ZnPg==" alt="Windows 10/11"></a>
   <a href="https://qingjian.app/docs/platforms/linux"><img src="https://img.shields.io/badge/Linux-Fcitx4%20%2F%205%20manual-lightgrey?logo=linux&amp;logoColor=white" alt="Linux: Fcitx4 / 5, khởi động thủ công"></a>
   <a href="https://qingjian.app/docs/platforms/android"><img src="https://img.shields.io/badge/Android-8.0%2B%20preview-lightgrey?logo=android&amp;logoColor=white" alt="Android 8.0+: bản xem trước"></a>
+</p>
+
+<p align="center">
+  <a href="https://trendshift.io/repositories/233641?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-233641"><img src="https://trendshift.io/api/badge/trendshift/repositories/233641/daily?language=Rust" alt="qingjian-team/qingjian | Trendshift" width="250" height="55"></a>
+  <a href="https://trendshift.io/repositories/233641?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-233641"><img src="https://trendshift.io/api/badge/trendshift/repositories/233641/daily" alt="qingjian-team/qingjian | Trendshift" width="250" height="55"></a>
 </p>
 
 Qingjian (Thanh Giản) là một bộ gõ. Bạn gõ như bình thường: nhập pinyin, chọn từ gợi ý, viết cả câu. Một bản dịch nằm bên cạnh mỗi từ gợi ý giúp việc học ngoại ngữ diễn ra tự nhiên trong lúc gõ hằng ngày. Bản dịch luôn chỉ là thông tin phụ, không bao giờ lấn át văn bản bạn đang nhập.

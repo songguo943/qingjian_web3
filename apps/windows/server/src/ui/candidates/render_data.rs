@@ -29,6 +29,9 @@ pub(crate) struct RenderData {
     /// 页码，只有多页时有。
     pub(super) footer: Option<String>,
 
+    /// 往前 / 往后还有页：主题把翻不动的箭头画淡。
+    pub(super) pages_around: (bool, bool),
+
     /// 整句补全，画在拼音行右侧。
     pub(super) sentence: Option<String>,
 
@@ -53,6 +56,9 @@ pub(crate) struct RenderData {
     /// 译词旁是否显示词性标注（随帧下发的 `[general] translation_pos`）。
     pub(super) show_pos: bool,
 
+    /// 英文候选的 `reading` 是音标、用淡色画（随帧下发的 `[general] show_english_pronunciation`）。
+    pub(super) english_reading_ipa: bool,
+
     /// 输入状态，给主题显示中 / 英、简 / 繁等。
     pub(super) mode: Mode,
 }
@@ -66,6 +72,7 @@ impl RenderData {
             rows: Vec::new(),
             highlight: usize::MAX,
             footer: None,
+            pages_around: (false, false),
             sentence: None,
             notice: None,
             layout: LayoutMode::default(),
@@ -74,6 +81,7 @@ impl RenderData {
             appearance: Appearance::default(),
             show_code: false,
             show_pos: true,
+            english_reading_ipa: false,
             mode: Mode::default(),
         }
     }
@@ -84,6 +92,7 @@ impl RenderData {
         self.appearance = frame.appearance;
         self.show_code = frame.aux_code_show;
         self.show_pos = frame.translation_pos;
+        self.english_reading_ipa = frame.english_reading_ipa;
         self.preedit = window_preedit(frame);
         self.cursor = frame
             .window_preedit
@@ -105,7 +114,9 @@ impl RenderData {
                     candidate,
                     self.show_code,
                     self.show_pos,
+                    self.english_reading_ipa,
                 );
+                row.diff = frame.differs.get(i).cloned().unwrap_or_default();
                 if grid {
                     let labelled =
                         Some(i / frame.columns) == highlight_row && !candidate.text.is_empty();
@@ -119,6 +130,7 @@ impl RenderData {
         self.highlight = frame.highlight;
         self.footer =
             (frame.page_count > 1).then(|| format!("{}/{}", frame.page + 1, frame.page_count));
+        self.pages_around = (frame.page > 0, frame.page + 1 < frame.page_count);
         self.sentence = frame.sentence.clone();
         self.notice = frame.notice.clone();
     }
@@ -149,9 +161,12 @@ impl RenderData {
             columns: self.columns,
             column_ems: self.column_ems.clone(),
             footer: self.footer.clone(),
+            previous_page: self.pages_around.0,
+            next_page: self.pages_around.1,
             sentence: self.sentence.clone(),
             status: self.notice.clone(),
             mode: self.mode.clone(),
+            reversed: false,
         }
     }
 }

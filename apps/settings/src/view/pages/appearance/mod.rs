@@ -1,15 +1,19 @@
-//! 「外观」页：预览卡，外观（外观、主题），排布（排布、拼音显示位置），文字（渲染引擎、字体、两个字号），动效。
+//! 「外观」页：预览卡，外观（外观、主题），排布（排布、拼音显示位置），文字（渲染引擎、字体、两个字号、候选字粗细），动效。
 
 mod themes;
 
 use bamboo_slip::taffy::NodeId;
-use bamboo_slip::{Button, Checkbox, RenderError, SettingRow, Stepper, Ui, group, section_title};
+use bamboo_slip::{
+    Branch, Button, Checkbox, Look, RenderError, SettingRow, Stepper, Ui, group, section_title,
+};
 use qingjian_platform::{Appearance, CandidateRenderer, LayoutMode, PreeditMode};
 
+use crate::i18n::tr;
 use crate::message::{Message, Popup, SizeKind};
 use crate::support::Feature;
 use crate::view::Page;
-use crate::view::parts::controls::{choice, select, toggle};
+use crate::view::parts::branch::{branch, check_row, nested};
+use crate::view::parts::controls::{choice, select, toggle, toggle_info};
 
 pub fn appearance(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderError> {
     let theme = &page.theme;
@@ -25,15 +29,15 @@ pub fn appearance(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, Rend
         Appearance::label,
         |value| Message::set("general", "appearance", value.key()),
     )?;
-    let appearance = SettingRow::new("外观")
+    let appearance = SettingRow::new(tr("appearance.appearance"))
         .control(appearance)
         .build(ui, theme)?;
     let cards = themes::cards(ui, page)?;
-    let themes = SettingRow::new("主题")
+    let themes = SettingRow::new(tr("appearance.theme"))
         .control(cards)
         .stacked()
         .build(ui, theme)?;
-    out.push(section_title(ui, theme, "外观")?);
+    out.push(section_title(ui, theme, tr("appearance.appearance"))?);
     out.push(group(ui, theme, &[appearance, themes])?);
 
     let layout = choice(
@@ -45,19 +49,25 @@ pub fn appearance(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, Rend
         LayoutMode::label,
         |value| Message::set("general", "layout", value.key()),
     )?;
-    let mut layout = SettingRow::new("排布").control(layout);
-    if Feature::HorizontalGrid.here() {
-        let grid = Checkbox::new(general.horizontal_grid, "横排时 ↑ / ↓ 展开成多行")
-            .disabled(general.layout != LayoutMode::Horizontal)
-            .build(
-                ui,
-                theme,
-                "grid",
-                Message::set("general", "horizontal_grid", !general.horizontal_grid),
-            )?;
-        layout = layout.below(grid);
-    }
-    let layout = layout.build(ui, theme)?;
+    // 竹青照旧把勾选挂在控件下面；系统设置外观是这一行的从属项，一项一行
+    let layout_row = SettingRow::new(tr("appearance.layout")).control(layout);
+    let any = Feature::HorizontalGrid.here()
+        || Feature::VerticalReverseAbove.here()
+        || Feature::GridPageKeys.here();
+    let layout = if theme.look == Look::Plain || !any {
+        let row = layout_checks(ui, page)?
+            .into_iter()
+            .fold(layout_row, |row, check| row.below(check));
+        Branch::leaf(row.build(ui, theme)?)
+    } else {
+        let head = layout_row.build(ui, theme)?;
+        branch(ui, page, "layout", head, |ui| {
+            layout_checks(ui, page)?
+                .into_iter()
+                .map(|check| check_row(ui, page, check))
+                .collect()
+        })?
+    };
     let preedit = choice(
         ui,
         page,
@@ -67,12 +77,12 @@ pub fn appearance(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, Rend
         PreeditMode::label,
         |value| Message::set("general", "preedit", value.key()),
     )?;
-    let preedit = SettingRow::new("拼音显示位置")
-        .info("终端里显示不正常时选「只在窗口」")
+    let preedit = SettingRow::new(tr("appearance.preedit"))
+        .info(tr("appearance.preedit_info"))
         .control(preedit)
         .build(ui, theme)?;
-    out.push(section_title(ui, theme, "排布")?);
-    out.push(group(ui, theme, &[layout, preedit])?);
+    out.push(section_title(ui, theme, tr("appearance.layout"))?);
+    out.push(nested(ui, page, vec![layout, Branch::leaf(preedit)])?);
 
     let renderer = choice(
         ui,
@@ -83,43 +93,78 @@ pub fn appearance(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, Rend
         CandidateRenderer::label,
         |value| Message::set("general", "renderer", value.key()),
     )?;
-    let renderer = SettingRow::new("渲染引擎")
+    let renderer = SettingRow::new(tr("appearance.renderer"))
         .control(renderer)
         .build(ui, theme)?;
     // 字体与字号只对青简渲染器生效
     let own = general.renderer == CandidateRenderer::Qingjian;
     let font_name = if general.font.is_empty() {
-        "系统字体"
+        tr("common.system_font")
     } else {
         general.font.as_str()
     };
     let font = select(ui, page, Popup::Font, (font_name, &[]), 180.0, !own)?;
-    let font = SettingRow::new("字体").control(font).build(ui, theme)?;
+    let font = SettingRow::new(tr("appearance.font"))
+        .control(font)
+        .build(ui, theme)?;
     let candidate = size(ui, page, SizeKind::Candidate, own)?;
-    let candidate = SettingRow::new("候选字号")
+    let candidate = SettingRow::new(tr("appearance.candidate_size"))
         .control(candidate)
         .build(ui, theme)?;
     let annotation = size(ui, page, SizeKind::Annotation, own)?;
-    let customized =
-        general.candidate_font_size.get().is_some() || general.annotation_font_size.get().is_some();
-    let reset = Button::new("恢复主题字号")
+    let customized = general.candidate_font_size.get().is_some()
+        || general.annotation_font_size.get().is_some()
+        || general.candidate_font_weight().is_some();
+    let reset = Button::new(tr("appearance.reset_sizes"))
         .disabled(!own || !customized)
         .build(ui, theme, "reset-sizes", Message::ResetSizes)?;
-    let annotation = SettingRow::new("译文字号")
+    let annotation = SettingRow::new(tr("appearance.annotation_size"))
         .control(annotation)
         .below(reset)
         .build(ui, theme)?;
-    out.push(section_title(ui, theme, "文字")?);
-    out.push(group(ui, theme, &[renderer, font, candidate, annotation])?);
+    let mut rows = vec![renderer, font, candidate];
+    if Feature::CandidateFontWeight.here() {
+        let value = page.settings.weight();
+        let weight = Stepper::new(&value.to_string())
+            .limits(value > 100, value < 900)
+            .disabled(!own)
+            .build(
+                ui,
+                theme,
+                "candidate-weight",
+                Message::Weight(-1),
+                Message::Weight(1),
+            )?;
+        rows.push(
+            SettingRow::new(tr("appearance.candidate_weight"))
+                .info(tr("appearance.candidate_weight_info"))
+                .control(weight)
+                .build(ui, theme)?,
+        );
+    }
+    rows.push(annotation);
+    if Feature::CandidateDiffHighlight.here() {
+        rows.push(toggle_info(
+            ui,
+            page,
+            tr("appearance.diff_highlight"),
+            Some(tr("appearance.diff_highlight_info")),
+            ("general", "candidate_diff_highlight"),
+            general.candidate_diff_highlight,
+            !own,
+        )?);
+    }
+    out.push(section_title(ui, theme, tr("appearance.section_text"))?);
+    out.push(group(ui, theme, &rows)?);
 
     let animations = toggle(
         ui,
         page,
-        "过渡动画",
+        tr("appearance.animations"),
         ("general", "animations"),
         general.animations,
     )?;
-    out.push(section_title(ui, theme, "动效")?);
+    out.push(section_title(ui, theme, tr("appearance.section_motion"))?);
     out.push(group(ui, theme, &[animations])?);
     Ok(out)
 }
@@ -155,4 +200,52 @@ fn trim(value: f32) -> String {
     } else {
         format!("{value:.1}")
     }
+}
+
+/// 排布的几个勾选：横排展开成多行、竖排倒着排、翻页键也展开，按平台有哪几个。
+fn layout_checks(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderError> {
+    let theme = &page.theme;
+    let general = &page.settings.config.general;
+    let mut checks = Vec::new();
+    if Feature::HorizontalGrid.here() {
+        let grid = Checkbox::new(general.horizontal_grid, tr("appearance.horizontal_grid"))
+            .disabled(general.layout != LayoutMode::Horizontal)
+            .build(
+                ui,
+                theme,
+                "grid",
+                Message::set("general", "horizontal_grid", !general.horizontal_grid),
+            )?;
+        checks.push(grid);
+    }
+    if Feature::VerticalReverseAbove.here() {
+        let reverse = Checkbox::new(
+            general.vertical_reverse_above,
+            tr("appearance.reverse_above"),
+        )
+        .disabled(general.layout != LayoutMode::Vertical)
+        .build(
+            ui,
+            theme,
+            "reverse-above",
+            Message::set(
+                "general",
+                "vertical_reverse_above",
+                !general.vertical_reverse_above,
+            ),
+        )?;
+        checks.push(reverse);
+    }
+    if Feature::GridPageKeys.here() {
+        let paging = Checkbox::new(general.grid_page_keys, tr("appearance.grid_page_keys"))
+            .disabled(general.layout != LayoutMode::Horizontal)
+            .build(
+                ui,
+                theme,
+                "grid-page-keys",
+                Message::set("general", "grid_page_keys", !general.grid_page_keys),
+            )?;
+        checks.push(paging);
+    }
+    Ok(checks)
 }

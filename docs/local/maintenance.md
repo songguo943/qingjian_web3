@@ -8,8 +8,9 @@
 - `pr/*`、`local/strict-match-v2`、`local/integration`：2026-10-26 同步上游时按改动拆开的分支，留作记录，之后不再单独维护。
 - `main`：老的本地 main，不再用；`fork` 远端是自己的 GitHub 仓库，`origin` 是上游。
 
-我们在上游之上的改动：可信口径回放、格子保底留按原样读的词（山沟沟）、混输比分按最好的切分（这个呢、#766）、
+我们在上游之上的改动：可信口径回放、格子保底留按原样读的词（山沟沟）、
 模糊音整句排在敲对的词后面、选择次数竞争圈、BIP-39 助记词先攒着不学、严格匹配、自适应偏好（近期权重、英文 / emoji 降级、整句让位）。
+（混输比分按最好切分的「这个呢」修复已由上游 `english_tail` 吸收。）
 
 ## 与远端保持一致（自动）
 
@@ -36,13 +37,13 @@ git merge origin/main          # 有冲突就逐个解决：两边都加的配�
 ## 合并后必须跑的检查
 
 ```bash
-export PATH="$HOME/.cargo/bin:$PATH" RUSTUP_TOOLCHAIN=1.96.0
+export PATH="$HOME/.cargo/bin:$PATH" RUSTUP_TOOLCHAIN=1.100.0
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --no-fail-fast
 cargo build --release -p qingjian-cli
 scripts/local/regression.py target/release/qingjian-cli          # 报过的例子，全部 OK 才装
-target/release/qingjian-cli --replay "$HOME/Library/Application Support/Qingjian/input-log.jsonl" --misses 0
+target/release/qingjian-cli --replay "$HOME/Library/Application Support/Qingjian/records/input-log.jsonl" --misses 0
 ```
 
 回放看「可信口径」三行，和上一次装的版本比（2026-10-26 的数：挑选 18.2%、接受 97.6%、撤销 73.0%）：

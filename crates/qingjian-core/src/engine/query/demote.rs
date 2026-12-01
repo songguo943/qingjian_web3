@@ -1,7 +1,8 @@
 //! 没选过的英文词与 emoji 往后挪：同一个输入串自启用以来上屏够多次，这个候选却从没被选过，
 //! 就排到前几个汉字候选之后，不再占着固定的第 2、3 位。
 
-use super::*;
+use crate::engine::{DEMOTE_AFTER_WORDS, DEMOTE_EVIDENCE, Learner};
+use crate::{Candidate, CandidateKind, Engine};
 
 impl Engine {
     /// 证据（该输入串自启用以来上屏 ≥ [`DEMOTE_EVIDENCE`] 次）够了，就把「从没选过」的英文词 / emoji / 颜文字 / 符号

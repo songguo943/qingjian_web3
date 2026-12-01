@@ -10,10 +10,11 @@ pub use target::CodeTarget;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use bamboo_slip::Waker;
+use bamboo_slip::{ParentWindow, Waker};
 use qingjian_dictionary::import::{ImportedDictionary, import_code_words};
 use qingjian_dictionary::{Dictionary, DictionaryError, import, import_aux_code_table};
 
+use crate::i18n::{tr, tr_args};
 use crate::library::Kind;
 
 /// 导入结果里每类跳过的词最多列几个。
@@ -36,19 +37,30 @@ impl ImportJob {
         &mut self,
         kind: Kind,
         code: CodeTarget,
+        parent: Option<&ParentWindow>,
         waker: Option<Waker>,
     ) -> Result<bool, String> {
-        let dir = kind.user_dir().ok_or("找不到数据目录")?;
-        let words_dir = Kind::CodeWords.user_dir().ok_or("找不到数据目录")?;
-        let dialog = match kind {
-            Kind::Dictionary | Kind::CodeWords => rfd::FileDialog::new()
-                .add_filter("词库文件", &["tsv", "txt", "yaml", "yml", "qj"])
-                .set_title("导入词库"),
-            Kind::CodeTable => rfd::FileDialog::new()
-                .add_filter("码表文件", &["yaml", "yml", "qj"])
-                .set_title("导入码表"),
+        let dir = kind.user_dir().ok_or(tr("common.no_data_dir"))?;
+        let words_dir = Kind::CodeWords.user_dir().ok_or(tr("common.no_data_dir"))?;
+        let base = match parent {
+            Some(parent) => rfd::FileDialog::new().set_parent(parent),
+            None => rfd::FileDialog::new(),
         };
-        let Some(sources) = dialog.add_filter("所有文件", &["*"]).pick_files() else {
+        let dialog = match kind {
+            Kind::Dictionary | Kind::CodeWords => base
+                .add_filter(
+                    tr("import.dictionary_files"),
+                    &["tsv", "txt", "yaml", "yml", "scel", "qj", "qjz"],
+                )
+                .set_title(tr("dictionaries.import")),
+            Kind::CodeTable => base
+                .add_filter(tr("import.code_table_files"), &["yaml", "yml", "qj"])
+                .set_title(tr("input.import_code_table")),
+        };
+        let Some(sources) = dialog
+            .add_filter(tr("import.all_files"), &["*"])
+            .pick_files()
+        else {
             return Ok(false);
         };
         self.running = Some(kind);
@@ -89,9 +101,13 @@ fn run(kind: Kind, sources: &[PathBuf], dir: &Path, words_dir: &Path, code: &Cod
                     .map(|done| {
                         (
                             done.path,
-                            format!(
-                                "已导入「{}」，{} 条，并进{}的码表",
-                                done.name, done.entries, code.label
+                            tr_args(
+                                "import.merged",
+                                &[
+                                    ("name", &done.name),
+                                    ("n", &done.entries),
+                                    ("code", &code.label),
+                                ],
                             ),
                         )
                     }),
@@ -105,16 +121,23 @@ fn run(kind: Kind, sources: &[PathBuf], dir: &Path, words_dir: &Path, code: &Cod
                     .map(|done| {
                         (
                             done.path,
-                            format!(
-                                "已导入「{}」，{} 条，并进{}的码表",
-                                done.name, done.entries, code.label
+                            tr_args(
+                                "import.merged",
+                                &[
+                                    ("name", &done.name),
+                                    ("n", &done.entries),
+                                    ("code", &code.label),
+                                ],
                             ),
                         )
                     }),
                 imported => imported.map(|done| {
                     (
                         done.path,
-                        format!("已导入「{}」，{} 条", done.name, done.entries),
+                        tr_args(
+                            "import.imported",
+                            &[("name", &done.name), ("n", &done.entries)],
+                        ),
                     )
                 }),
             },
@@ -122,9 +145,15 @@ fn run(kind: Kind, sources: &[PathBuf], dir: &Path, words_dir: &Path, code: &Cod
                 let report = done.report;
                 (
                     done.path,
-                    format!(
-                        "已导入「{}」：读入 {}，有码 {}，无码 {}，跳过 {}",
-                        done.name, report.read, report.with_code, report.no_code, report.skipped
+                    tr_args(
+                        "import.code_table_report",
+                        &[
+                            ("name", &done.name),
+                            ("read", &report.read),
+                            ("with_code", &report.with_code),
+                            ("no_code", &report.no_code),
+                            ("skipped", &report.skipped),
+                        ],
                     ),
                 )
             }),
@@ -137,22 +166,23 @@ fn run(kind: Kind, sources: &[PathBuf], dir: &Path, words_dir: &Path, code: &Cod
                 lines.push(line);
             }
             Err(DictionaryError::NoCodeEntries) => {
-                lines.push(format!("{file}：没认出码表，要「词 + 码」两列，码只收 a–z"));
+                lines.push(tr_args("import.no_codes", &[("file", &file)]));
             }
             Err(DictionaryError::NoWordEntries) => {
-                lines.push(format!("{file}：词表里的字都不在随包词库，推不出读音"));
+                lines.push(tr_args("import.no_words", &[("file", &file)]));
             }
             Err(DictionaryError::Corrupt(_) | DictionaryError::Line { .. })
                 if kind != Kind::CodeTable =>
             {
                 tracing::warn!(source = %source.display(), "导入失败，格式不对");
-                lines.push(format!(
-                    "{file}：没认出格式。词库要「词、拼音、词频」三列，拼音音节用空格分开；只有词的表（txt 或 Rime 词库）也行，读音按随包词库补；五笔词库要「词、编码、词频」三列"
-                ));
+                lines.push(tr_args("import.bad_format", &[("file", &file)]));
             }
             Err(error) => {
                 tracing::warn!(source = %source.display(), %error, "导入失败");
-                lines.push(format!("{file} 导入失败：{error}"));
+                lines.push(tr_args(
+                    "import.failed",
+                    &[("file", &file), ("error", &error)],
+                ));
             }
         }
     }
@@ -166,7 +196,10 @@ fn run(kind: Kind, sources: &[PathBuf], dir: &Path, words_dir: &Path, code: &Cod
 /// 词库导入的结果行：无读音词表附上跳过的条数与几个词，普通词库只写条数。
 fn dictionary_line(done: &ImportedDictionary) -> String {
     let imported = &done.imported;
-    let mut line = format!("已导入「{}」，{} 条", imported.name, imported.entries);
+    let mut line = tr_args(
+        "import.imported",
+        &[("name", &imported.name), ("n", &imported.entries)],
+    );
     let Some(report) = &done.report else {
         return line;
     };
@@ -179,15 +212,20 @@ fn dictionary_line(done: &ImportedDictionary) -> String {
         .take(MAX_SKIPPED_SHOWN)
         .map(String::as_str)
         .collect();
-    line.push_str(&format!(
-        "；{} 条跳过（字不在随包词库）：{}{}",
-        report.unknown.len(),
-        shown.join("、"),
-        if report.unknown.len() > MAX_SKIPPED_SHOWN {
-            "…"
-        } else {
-            ""
-        }
+    line.push_str(&tr_args(
+        "import.skipped",
+        &[
+            ("n", &report.unknown.len()),
+            ("words", &shown.join(tr("common.list_separator"))),
+            (
+                "more",
+                &if report.unknown.len() > MAX_SKIPPED_SHOWN {
+                    "…"
+                } else {
+                    ""
+                },
+            ),
+        ],
     ));
     line
 }
@@ -210,6 +248,7 @@ mod tests {
 
     #[test]
     fn word_list_results_mention_the_skipped_words() {
+        bamboo_slip_i18n::pin_locale("zh-Hans");
         assert_eq!(dictionary_line(&done(None)), "已导入「names」，12 条");
         let known = Report {
             words: 12,

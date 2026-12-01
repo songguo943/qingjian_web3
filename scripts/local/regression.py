@@ -4,7 +4,7 @@
 用法（仓库根目录）：
     scripts/local/regression.py target/release/qingjian-cli
 
-会把 ~/Library/Application Support/Qingjian/user*.tsv 复制到临时目录再用（CLI 带 --user-dict 会写回，
+会把 ~/Library/Application Support/Qingjian/learning/user*.tsv（0.3.4 前为根下 user*.tsv）复制到临时目录再用（CLI 带 --user-dict 会写回，
 不能直接指向真实数据），跑完删掉。全部通过退出码 0，否则 1。
 """
 import glob, os, re, shutil, subprocess, sys, tempfile
@@ -60,7 +60,14 @@ def top(items, n=3):
 def main():
     cli = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(REPO, "target/release/qingjian-cli"))
     scratch = tempfile.mkdtemp(prefix="qj-regression-")
-    for path in glob.glob(os.path.join(DATA, "user*.tsv")):
+    learning_files = glob.glob(os.path.join(DATA, "learning", "user*.tsv"))
+    if not learning_files:
+        learning_files = [
+            path
+            for path in glob.glob(os.path.join(DATA, "user*.tsv"))
+            if os.path.basename(path) != "user-vocab.tsv"
+        ]
+    for path in learning_files:
         shutil.copy2(path, scratch)
     user = os.path.join(scratch, "user.tsv")
     failures = 0
@@ -81,7 +88,7 @@ def main():
 
     try:
         print("== 带个人数据（临时副本）")
-        for ctx, py, want in [("好", "hao", "吧"), ("走", "zou", "吧"), ("没有", "meiyou", "把"), ("帮我", "bangwo", "把")]:
+        for ctx, py, want in [("好", "hao", "吧"), ("走", "zou", "吧"), ("你", "ni", "把"), ("帮我", "bangwo", "把")]:
             d = run(user, [(py, ctx)], "ba")
             check(f"{ctx}+ba → {top(d)}（期望 {want}）", d.get(1) == want)
         d = run(user, [("hao", "好"), ("ba", "吧")] * 2 + [("bangwo", "帮我")], "ba")

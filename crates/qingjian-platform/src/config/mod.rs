@@ -1,8 +1,11 @@
 mod appearance;
 mod apps;
+mod auto_phrase;
 mod aux_code;
 mod candidate_renderer;
+mod clipboard;
 mod code_rules;
+mod commit_key;
 mod dictionaries;
 mod emoji_count;
 mod font_size;
@@ -20,11 +23,14 @@ mod optional_key_combo;
 mod page_keys;
 mod phrases;
 mod preedit_mode;
+mod retired;
 mod scheme;
 mod shift_letter;
 mod shortcut;
 mod status_bar;
 mod switch_key;
+mod third_input_method;
+mod transfer;
 mod update;
 
 use std::collections::BTreeMap;
@@ -42,15 +48,21 @@ pub use apps::{
     AppsConfig, DEFAULT_ENGLISH_CANDIDATES_ON, DEFAULT_ENGLISH_CANDIDATES_ON_LINUX,
     DEFAULT_ENGLISH_CANDIDATES_ON_MACOS, DEFAULT_ENGLISH_CANDIDATES_ON_WINDOWS,
 };
+pub use auto_phrase::AutoPhraseConfig;
 pub use aux_code::AuxCodeConfig;
 pub use candidate_renderer::CandidateRenderer;
+pub use clipboard::{
+    CLIPBOARD_HISTORY_LIMITS, ClipboardConfig, ClipboardEdge, DEFAULT_CLIPBOARD_EXCLUDED_APPS,
+};
 pub use code_rules::CodeRules;
+pub use commit_key::{CommitKey, CommitKeys, CommitRoute};
 pub use dictionaries::{DEFAULT_DOMAINS, DictionariesConfig};
 pub use emoji_count::EmojiCount;
 pub use font_size::FontSize;
 pub use general::{
     DEFAULT_KEY_HINT_OPACITY, DEFAULT_PAGE_KEYS, DEFAULT_THEME, GeneralConfig,
-    LEARNING_LANGUAGE_OFF, MAX_PAGE_SIZE, PAGE_KEY_OPTIONS,
+    LEARNING_LANGUAGE_OFF, MAX_PAGE_SIZE, PAGE_KEY_OPTIONS, UI_LANGUAGE_DEFAULT,
+    UI_LANGUAGE_SYSTEM,
 };
 pub use highlight_keys::HighlightKeys;
 pub use key_combo::KeyCombo;
@@ -62,12 +74,15 @@ pub use model::{LocalModel, LocalModelConfig, ZhiyiTier};
 pub use modifiers::Modifiers;
 pub use numpad_digit::NumpadDigit;
 pub use page_keys::PageKeys;
+pub use phrases::{export_phrases, import_phrases};
 pub use preedit_mode::PreeditMode;
 pub use scheme::{Scheme, scheme_label, scheme_name};
 pub use shift_letter::ShiftLetter;
 pub use shortcut::ShortcutConfig;
 pub use status_bar::StatusBarConfig;
 pub use switch_key::{SwitchKey, SwitchKeys};
+pub use third_input_method::ThirdInputMethod;
+pub use transfer::{export_settings, import_settings};
 pub use update::{UpdateChannel, UpdateConfig};
 
 /// 用户配置文件（TOML）。所有平台同一份格式，缺省值全部在各分节的 `Default` 里。
@@ -76,6 +91,8 @@ pub use update::{UpdateChannel, UpdateConfig};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// 五笔连续组词的开关与最大词长，不改变拼音、双拼的学习规则。
+    pub auto_phrase: AutoPhraseConfig,
     /// 常规：学习语言、每页候选数、翻页键、外观。
     pub general: GeneralConfig,
 
@@ -106,6 +123,9 @@ pub struct Config {
 
     /// 本地整句模型。
     pub model: LocalModelConfig,
+
+    /// 青简剪贴板（实验功能）。
+    pub clipboard: ClipboardConfig,
 
     /// 检查更新。
     pub update: UpdateConfig,
@@ -139,7 +159,7 @@ english_candidates_on = [
 macro_rules! template_apps {
     () => {
         r#"[apps]
-# 按应用改行为，条目是 bundle identifier（`*` 结尾按前缀匹配）。开着「详细日志」时切到一个应用会把它的 bundle identifier 记进日志
+# 按应用改行为，条目是 bundle identifier（`*` 结尾按前缀匹配）。切到一个应用时运行日志里会记下它的 bundle identifier
 # 英文模式（Caps Lock）下给候选的应用（白名单）：浏览器、聊天、办公与笔记这类写成段文字的地方。没列的应用里英文字母原样交给应用，
 # 免得挡住终端 / 编辑器自己的补全，或吞掉设计、3D 软件的单键快捷键。写成 ["*"] 就处处都给，再用 english_candidates_off 排除个别应用
 english_candidates_on = [
@@ -147,7 +167,7 @@ english_candidates_on = [
   "com.apple.TextEdit", "com.apple.Notes", "com.apple.mail", "com.apple.MobileSMS", "com.apple.iWork.Pages", "com.apple.iWork.Keynote",
   "com.microsoft.Word", "com.microsoft.Powerpoint", "com.microsoft.Outlook", "com.microsoft.onenote.mac", "com.microsoft.teams2", "com.kingsoft.wpsoffice.mac",
   "com.tencent.xinWeChat", "com.tencent.qq", "com.tencent.WeWorkMac", "com.alibaba.DingTalkMac", "com.electron.lark",
-  "ru.keepcoder.Telegram", "com.tdesktop.Telegram", "com.hnc.Discord", "com.tinyspeck.slackmacgap", "md.obsidian", "notion.id", "abnerworks.Typora",
+  "ru.keepcoder.Telegram", "com.tdesktop.Telegram", "com.hnc.Discord", "com.tinyspeck.slackmacgap", "com.vng.zalo", "com.anthropic.claudefordesktop", "md.obsidian", "notion.id", "abnerworks.Typora",
 ]
 "#
     };
@@ -183,9 +203,13 @@ switch_mode = []
 # 任意修饰键组合（option / shift / control / command 用 + 连），偏好设置里点按钮录制；别用 control+数字（系统切桌面）和 command+数字（应用切标签页）
 translation = "option"
 translation_second = "shift+option"
+# macOS：回车优先上屏高亮候选的第一条非中文译词；无可用译词时仍原样上屏，空格不变
+enter_translation = false
 # 把应用里选中的文字译成学习语言（要开着云服务）：译文先出现在候选窗口，回车替换选中的文字，Esc 保留原文
 # 修饰键 + 一个字母或数字，任意组合；避开 ⌘T 这类应用常用键
 translate_selection = "control+option+t"
+# 没在打字时打开符号面板的「翻译」组（要开着云服务）：框里打一句，译文停顿后出现在光标处，回车上屏
+translate_panel = "control+option+y"
 "#
     };
 }
@@ -220,6 +244,8 @@ translation_second = "shift+ctrl"
 translate_selection = "ctrl+alt+t"
 # Windows 组句中按需调用 AI
 predict = "ctrl+alt+j"
+# 没在打字时打开符号面板的「翻译」组（要开着云服务）：框里打一句，译文停顿后出现在光标处，回车上屏
+translate_panel = "ctrl+alt+y"
 "#
     };
 }
@@ -239,13 +265,18 @@ page_size = 9
 page_keys = "[]"
 # 候选窗口外观：system 跟随系统 / light 浅色 / dark 深色
 appearance = "system"
-# 候选窗口主题（主题 id）：qingjian 青简绿 / system-blue 系统蓝 / wechat 微信绿 / sakura 樱花 / dafeiyu 大肥鱼 / miku 初音未来 / bocchi 波奇酱。只对青简渲染器生效
+# 候选窗口主题（主题 id）：qingjian 青简绿 / system-blue 系统蓝 / wechat 微信绿 / sujian 素笺 / sakura 樱花 / dafeiyu 大肥鱼 / miku 初音未来 / bocchi 波奇酱。只对青简渲染器生效
 theme = "qingjian"
 # 候选窗口排布：vertical 竖排 / horizontal 横排（横排只给高亮候选显示译文）
 layout = "vertical"
 # 横排时 ↑ / ↓ 把单行展开成 6 行矩阵并换行（一行一页候选），← / → 改为在候选之间移动（拼音光标用 ⌥←/→、⌘←/→），
 # Esc 第一下先收回单行。缺省 false：横排下 ↑ / ↓ 逐个移动高亮、← / → 移动拼音光标，与以前一样。只有 macOS 用
 horizontal_grid = false
+# 横排时翻页键（主翻页键、额外翻页键、PageUp / PageDown、Tab）也像 ↓ 一样展开成矩阵并换行，展开后一次翻一屏。
+# 缺省 false：翻页键照旧整页翻。macOS 与 Windows 用
+grid_page_keys = false
+# 竖排的候选窗口放在光标上方时（下方放不下）倒着排，1 在最下面、紧挨输入行；缺省关。只有 Windows 用
+vertical_reverse_above = false
 # 候选窗口由谁绘制：qingjian 青简渲染器（各平台一致，主题走它）/ system 系统原生绘制（渲染器有问题时的退路）
 renderer = "qingjian"
 # 候选窗口字体（字族名，如 "LXGW WenKai"）；空为系统字体。只对青简渲染器生效，没装这个字体时自动回到系统字体
@@ -253,6 +284,8 @@ font = ""
 # 候选字、译文的字号（点），盖过主题；0 用主题的。只对青简渲染器生效
 candidate_font_size = 0
 annotation_font_size = 0
+# 候选字的字重（粗细），100–900（400 常规、500 中等、700 粗体），盖过主题；0 用主题的。只对青简渲染器生效
+candidate_font_weight = 0
 # 候选窗口的过渡动画（高亮滑动、主题里的循环动画）；false 时直接跳到位，与系统「减弱动态效果」一样
 animations = true
 # 组句中的拼音显示在哪：both 行内和候选窗口 / inline 只在行内 / window 只在候选窗口（应用里不放 marked text）
@@ -265,6 +298,10 @@ english_candidates = true
 traditional_variant = "off"
 # 中文模式下整段输入是英文词时（hello / key）是否让中文候选排第一、英文词第二；缺省 false：拼音不像话的输入英文词排第一
 chinese_first = false
+# 拼写纠错：拼音敲错时给纠正后的候选（nihooma → 你好吗）；敲的拼音照原样读得通时纠正只当备选。false 时只按敲的原样读
+spelling_correction = true
+# 零声母简写：全拼下用 a / e / o 代表对应零声母音节（aquan → 安全、e'liao → 饵料）；可能与全拼重码，缺省关
+zero_initial_abbreviation = false
 # 中文模式下整段是英文词或英文词的开头时给英文候选与补全（hello、compa → company）；false 时中文模式只出中文，英文模式不受影响
 english_in_chinese = true
 # 中文模式下英文候选（精确词 + 补全）最多几个，1–4；1 时只留最靠前的一条
@@ -277,6 +314,8 @@ strict_match = false
 # 自适应学习：词排序按最近的选择加权，没选过的英文词 / emoji 往后挪，整句不压住你选过的词；缺省 true。
 # 关掉后三处都和以前一样（选择记录照常进行，重新打开时有数据可用）
 adaptive_learning = true
+# 英文候选旁显示音标（cargo /ˈkɑrɡoʊ/）；只对英文候选生效，中文候选不受影响。没有音标的词不显示、也不出错
+show_english_pronunciation = false
 # 候选后面一次最多配几个 emoji（kaixin → 开心 😄），0–3；0 时候选里只有字词
 emoji = 3
 # 候选后面一次最多配几个颜文字（ku → 哭 (T_T)），0–3
@@ -293,6 +332,8 @@ numpad_digit = "select"
 # 内置英文模式：开着时单击切换键（[shortcut] switch_mode）或 Caps Lock 亮着进英文模式
 # 关掉后青简保持中文模式，切换键与语言栏按钮都不再切过去；要打英文请用系统快捷键（Win+Space）切到别的输入法。Windows 与 Linux 用，macOS 的中英切换是 Caps Lock
 english_mode = true
+# 连按两次 Shift 切换到的第三输入法：off 不启用 / vietnamese 越南语。当前版本先保存设置，输入法实现完成后生效
+double_shift_input = "off"
 # 初始英文：Windows 是青简启动时，按应用记忆时也用于没有记录的应用；Linux 是新打开的应用和窗口
 default_english = false
 # Windows：按应用 exe 名记住中英状态，重启青简后重新使用初始模式
@@ -301,6 +342,12 @@ remember_mode_per_app = false
 full_width_punctuation = true
 # 英文模式下的同一件事，中英各记一份，状态条切的是当前模式那份；只有 Windows 用
 english_full_width_punctuation = false
+# 敲左括号、左引号、左书名号时连右半边一起补上，光标停在中间；紧接着敲右半边跳过补上的那个，刚补完就退格两个一起删。
+# 中文与日文模式一份（缺省开），英文模式一份（缺省关：代码编辑器自己会补）。Windows 与 Android 用
+pair_punctuation = true
+english_pair_punctuation = false
+# 中文标点开着也保持半角的符号，几个连写；比如写 "`" 让 ` 键出反引号而不是间隔号 ·。缺省空
+half_width_symbols = ""
 # 组句中敲会转全角的标点（, . ? ! 等，翻页键除外）先把高亮候选上屏、再补该标点（nihao, 一气打完「你好，」）；
 # 缺省 false：标点进英文直输段，与以前一致
 punct_commits = false
@@ -309,8 +356,13 @@ punct_commits = false
 aux_code_key = ";"
 # 候选上是否显示码（方括号紧跟在候选词后面，如「鹤[rbm] crane」）。缺省关
 aux_code_show = false
+# 辅码态下码段是否只调顺序、不筛候选：true 时码段对不上的词留到后面，一个都对不上还会按音节拼出提示词。
+# 缺省 false：码段就是过滤器，对不上的词不出，与辅码一直以来的行为一致
+aux_code_weighting = false
 # 候选窗口顶部的拼音行按高亮候选显示带调拼音（gān'gà），应用里的拼音不变；macOS、Windows 用。缺省关
 show_tones = false
+# 长候选（4 字及以上）里与首选不一样的字用主题差异色标出；false 时整条候选同色，不标差异字；macOS、Windows 用。缺省开
+candidate_diff_highlight = true
 # 码段删空后是否留在辅码状态：true 删空后 ; 仍在、候选全部回来，再按一次退格才退出辅码；false 删空即回拼音状态
 aux_code_keep_empty = true
 # 拼音方案：留空或 pinyin 为全拼 / xiaohe 小鹤双拼 / ziranma 自然码 / microsoft 微软双拼 / sogou 搜狗双拼 / abc 智能ABC / xiaolang 小浪双拼 / shoudao 首道双拼 / jiajia 拼音加加 / ziguang 紫光双拼 /
@@ -319,6 +371,10 @@ aux_code_keep_empty = true
 scheme = ""
 # 双拼方案下 preedit 显示原始按键（如 ljse）还是展开成全拼（lan'se）；缺省 false（展开成全拼）
 shuangpin_raw_preedit = false
+# 双拼方案下候选窗口的拼音行显示原始按键还是全拼，与上一项各管各的；缺省 false（全拼）；macOS、Windows 用
+shuangpin_raw_window = false
+# 双拼方案下同时接受全拼：开着时打拼音也用全拼，同一段输入里两种打法可以混用（一边双拼一边全拼的人共用一份配置）
+shuangpin_full_pinyin = false
 # 一段拼音分几次选完时，先选的词留在输入框里、整段选完才一起上屏，退格先撤回最后一次选择；false 为选了就上屏
 hold_selections = true
 # 形码方案：留空或 off 为关，wubi86 为五笔（86 版），也可以写用户数据目录 schemes/ 下自己放的方案目录名。
@@ -334,19 +390,36 @@ input_log = true
 learning = true
 # 把系统设置「键盘 → 文本替换」里的条目当自定义短语：输入码（小写字母）敲全后出现，排在同权重的自定义短语之后；只有 macOS 用
 system_text_replacements = true
+# 在菜单栏显示「中 / 英」状态项；false 时隐藏，仍可从系统输入源菜单打开设置；只有 macOS 用
+menubar_indicator = true
 
 # 自定义短语示例：取消下面各行注释后启用；同一个输入码下按权重从高到低排在普通候选前面。
 # [[custom_phrases]]
 # code = "ww"       # 输入码：1–32 个小写英文字母
-# text = "；"       # 原样上屏的文本，可包含空格与换行
+# text = "；"       # 原样上屏的文本，可包含空格与换行；{year} {month} {day} {hour} {minute} {second} {weekday} 换成当前时间，{{ }} 是花括号本身
 # weight = 10       # 权重：1–999，可以相同，相同的按文件里的先后
 # enabled = true    # 是否启用
 
+[auto_phrase]
+# 五笔连续上屏首次即组词；不影响拼音和双拼的学习规则，关闭不删除已有词
+enabled = true
+# 五笔组词最大汉字数（2～10），不改变编码长度；学习总开关和私密输入优先
+max_chars = 4
+
 [shortcut]
+# 呼出剪贴板面板（实验功能，要开着 [clipboard] enabled）；至少两个修饰键加字母、数字或句号。
+# 缺省 Windows 是 "ctrl+alt+v"，macOS 是 "cmd+shift+v"
+# clipboard = "ctrl+alt+v"
 # Windows：切换当前模式的全 / 半角标点；空串禁用，可设为 "ctrl+." 或其他修饰键加字母、数字、句号
 toggle_punctuation = ""
 # Windows：在简体与上次用的繁体字形之间切换；空串禁用，可设为 "ctrl+shift+f" 或其他修饰键加字母、数字
 toggle_traditional = ""
+# Windows：组句中只看单字，再按一次恢复，上屏完自动回到正常候选；只在打字时拿走这个组合。空串禁用
+single_chars = "ctrl+d"
+# macOS、Windows：组句中按词跳，首选整句的第一个词先定下来、候选换成下一个词的；只在打字时拿走这个组合。空串禁用
+next_word = "ctrl+v"
+# macOS、Windows：组句中按 Ctrl + 字母（macOS 为 ⌃ + 字母）把光标跳到对应首字母的音节前，连按循环；已配的快捷键优先，未匹配到音节时交还应用
+syllable_jump = true
 # Windows：主翻页键之外同时启用的键对，可多选，如 ["[]", ",.", "-="]
 extra_page_keys = []
 # 前缀模式键，只能是 v / u / i 之一且互不相同（这三个字母不是任何拼音音节的开头）
@@ -359,6 +432,12 @@ question_mark = false
 # 候选高亮由哪对方向键移动：updown 用 ↑ / ↓ 移高亮、← / → 移拼音光标（缺省）；leftright 改用 ← / → 移高亮
 # leftright 时两键把「拼音行 + 候选栏」当成一条从左到右的序列走：→ 到拼音光标末位溢出成选词，← 到候选首位回拼音光标；↑ / ↓ 不做事。只有 Windows 用
 highlight_keys = "updown"
+# 额外用 Ctrl + F/B/N/P/A/E 导航候选（macOS）：竖排 P/N 移候选、B/F 翻页，横排相反；A/E 跳到当前页首个/最后一个真实候选，跳过空位；默认关
+extra_candidate_navigation = false
+# 组句时上屏高亮候选的键与原样上屏敲的字母的键：space / enter，都可写成 shift+space、shift+enter，或一个符号键如 ";"
+# 不能用 Ctrl / Alt / Win 组合、字母数字、翻页键；两项不能相同。空格或回车让出去后又没配给另一项，组句时按它不做事。Windows、Linux 用
+commit_candidate = "space"
+commit_raw = "enter"
 "#,
     template_shortcut_keys!(),
     r#"
@@ -373,16 +452,21 @@ l_r = false
 an_ang = false
 en_eng = false
 in_ing = false
+eng_ong = false
+# 自己加的规则，每条「音=音」：两边都是声母（"zh=j"）、都是韵母（"ian=iang"）或都是完整音节（"fa=hua"）。
+custom = []
+# custom 里暂时关掉的那些，删掉就重新开。
+custom_off = []
 
 "#,
     template_apps!(),
     r#"
 [dictionaries]
-# 随包的领域词库（法律 / 医学 / 地名 / 成语 / 诗词 / IT / 财经 / 饮食 / 动物 / 汽车 / 历史人物），列在这里的才加载；
-# 名字是文件名：animals automotive finance food historical_figures idioms it_computing law medicine places poetry_lines。
-# 偏好设置「词库」页可以勾选
+# 随包的领域词库（现在只有成语 idioms），列在这里的才加载；别的领域词库在偏好设置「词库 → 下载」里装
 domains = ["idioms"]
-# 自己导入的词库：放在配置同目录 dicts/ 下的 .qj 文件都会加载，这里列出要关掉的（文件名，不含扩展名）
+# 随包基础词库：false 时只出单字，词全靠导入、下载的词库
+base = true
+# 要关掉的词库：自己导入、下载的，按文件名（不含扩展名）
 disabled = []
 
 [aux_code]
@@ -394,10 +478,12 @@ enabled = false
 disabled = []
 
 [model]
-# 本地模型：在本机给候选重新排序，全程离线；停顿后几十毫秒生效。关掉只用词库统计
-enabled = true
-# 用哪个：tongbian 含章·通变（随包）/ zhiwei 含章·知微 / zhiyi 知意；后两个先在设置的「实验功能」里下载，没下载就用通变
+# 本地模型：在本机给整句候选重新排序或直接造句，全程离线；停顿后几十毫秒生效。缺省关，只用词库统计
+enabled = false
+# 用哪个：tongbian 含章·通变（按拼音造句）/ zhiyi 知意（按前文挑首选）；先在设置的「实验功能」里下载（Linux 随包带通变），没下载就不用模型
 name = "tongbian"
+# 知意用哪一版：zhiyi 1.4V2-Long-L12 / zhiyi-feather zhen-feather-preview-1121，在「实验功能」里下载、切换
+zhiyi_model = "zhiyi"
 # 知意的档位：saver 省电 / balanced 均衡 / accurate 准确（比的候选更多、看的前文更长，也更费电）
 zhiyi_tier = "balanced"
 # 应用读不到光标前的文字时，拿这个应用、这个输入框里刚打的字当前文；多少秒没打字就不算（0 表示一直算）
@@ -429,8 +515,6 @@ lookahead = 32
 slots = 2
 # 组句中除了词候选还要不要整句补全（preedit 右侧，Tab 接受）
 sentence = true
-# 本地整句候选右侧是否显示服务返回的译文；仅发送该候选文本，不发送光标前后上下文
-sentence_translation = false
 # 上屏的整句（含分几次打完的一句）翻成学习语言，记进生词本的时间线；只发那一句，不发光标前后的文字
 vocabulary_translation = true
 
@@ -445,6 +529,18 @@ enabled = false
 # 大小（百分比，60–150）；不跟候选字号走
 size = 100
 
+[clipboard]
+# 青简剪贴板（实验功能，Windows）：记录复制过的内容，按快捷键从屏幕一边弹出面板。默认关
+enabled = false
+# 面板从哪条边弹出：top、bottom、left、right
+edge = "bottom"
+# 最多留多少条，超了删最旧的
+history_limit = 1000
+# 暂时不记录新复制的内容
+paused = false
+# 从这些程序复制的内容不记录：程序名，不分大小写
+excluded_apps = ["KeePass", "KeePassXC", "1Password", "Bitwarden"]
+
 [update]
 # 检查更新：每天向官网（qingjian.app）读一次版本索引，有新版在菜单与设置的「关于」页提示；请求不带任何标识，不自动下载安装
 check = true
@@ -457,99 +553,6 @@ impl Config {
     /// 用户给形码方案 `id` 改的按键规则；没改过时全是 `None`。
     pub fn code_rules(&self, id: &str) -> CodeRules {
         self.code.get(id).copied().unwrap_or_default()
-    }
-
-    /// 保存自定义短语列表，冲突时不修改文件。
-    pub fn set_custom_phrases(
-        path: &Path,
-        phrases: &[qingjian_core::CustomPhrase],
-    ) -> Result<(), String> {
-        qingjian_core::custom_phrase::validate_phrases(phrases)?;
-        let source = match std::fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => TEMPLATE.to_owned(),
-            Err(e) => return Err(e.to_string()),
-        };
-        let mut document: DocumentMut = source.parse::<DocumentMut>().map_err(|e| e.to_string())?;
-        let existing = document
-            .get("custom_phrases")
-            .and_then(toml_edit::Item::as_array_of_tables)
-            .cloned()
-            .unwrap_or_default();
-        // 读配置时跳过的条目界面上看不到，保存时原样留在文件里，等用户自己改
-        let checked = phrases::check(existing.iter().map(|table| {
-            toml::from_str::<qingjian_core::CustomPhrase>(&table.to_string())
-                .map_err(|e| e.message().to_owned())
-        }));
-        let mut old = toml_edit::ArrayOfTables::new();
-        let mut skipped = Vec::new();
-        for (table, item) in existing.iter().zip(&checked) {
-            if item.is_ok() {
-                old.push(table.clone());
-            } else {
-                skipped.push(table.clone());
-            }
-        }
-        let mut used = std::collections::BTreeSet::new();
-        // 先按输入码和文本匹配，重排或删除时注释跟随原规则。
-        let mut matches: Vec<_> = phrases
-            .iter()
-            .map(|p| {
-                let found = old
-                    .iter()
-                    .enumerate()
-                    .find(|(_, t)| {
-                        t.get("code").and_then(toml_edit::Item::as_str) == Some(p.code.as_str())
-                            && t.get("text").and_then(toml_edit::Item::as_str)
-                                == Some(p.text.as_str())
-                    })
-                    .map(|(i, _)| i);
-                if let Some(i) = found {
-                    used.insert(i);
-                }
-                found
-            })
-            .collect();
-        // 等长列表中修改了输入码或文本的条目，沿用其未被占用的原表。
-        if old.len() == phrases.len() {
-            for (i, matched) in matches.iter_mut().enumerate() {
-                if matched.is_none() && used.insert(i) {
-                    *matched = Some(i);
-                }
-            }
-        }
-        let mut tables = toml_edit::ArrayOfTables::new();
-        for (p, matched) in phrases.iter().zip(matches) {
-            let mut t = matched
-                .and_then(|i| old.get(i))
-                .cloned()
-                .unwrap_or_default();
-            if t.contains_key("position") {
-                t = phrases::position_to_weight(&t);
-            }
-            for (key, mut value) in [
-                ("code", toml_edit::Value::from(p.code.as_str())),
-                ("text", toml_edit::Value::from(p.text.as_str())),
-                ("weight", toml_edit::Value::from(i64::from(p.weight))),
-                ("enabled", toml_edit::Value::from(p.enabled)),
-            ] {
-                if let Some(previous) = t.get(key).and_then(toml_edit::Item::as_value) {
-                    if previous.to_string() == value.to_string() {
-                        continue;
-                    }
-                    *value.decor_mut() = previous.decor().clone();
-                }
-                t[key] = toml_edit::Item::Value(value);
-            }
-            // 序列化按文档位置排序；统一锚点后，同组条目使用本次列表顺序。
-            t.set_position(old.iter().filter_map(toml_edit::Table::position).min());
-            tables.push(t);
-        }
-        for table in skipped {
-            tables.push(table);
-        }
-        document["custom_phrases"] = toml_edit::Item::ArrayOfTables(tables);
-        write_file(path, &document.to_string()).map_err(|e| e.to_string())
     }
 
     /// 读配置。文件不存在按默认值；存在但解析失败报错，不要静默吞掉用户的笔误。
@@ -574,6 +577,8 @@ impl Config {
         if let Some(key) = config.predict.resolve_api_key() {
             crate::logs::secrets::register(&key);
         }
+        // 界面语言同理：输入法进程里的候选菜单、提示与设置程序都按这一项
+        bamboo_slip_i18n::set_locale(config.general.ui_locale());
         Ok(config)
     }
 
@@ -661,7 +666,7 @@ impl Config {
 const APPEARANCE_COMMENT: &str = "# 候选窗口外观：system 跟随系统 / light 浅色 / dark 深色\n";
 
 /// 模板里 `theme` 那一行上方的注释，同上。
-const THEME_COMMENT: &str = "# 候选窗口主题（主题 id）：qingjian 青简绿 / system-blue 系统蓝 / wechat 微信绿 / sakura 樱花 / dafeiyu 大肥鱼 / miku 初音未来 / bocchi 波奇酱。只对青简渲染器生效\n";
+const THEME_COMMENT: &str = "# 候选窗口主题（主题 id）：qingjian 青简绿 / system-blue 系统蓝 / wechat 微信绿 / sujian 素笺 / sakura 樱花 / dafeiyu 大肥鱼 / miku 初音未来 / bocchi 波奇酱。只对青简渲染器生效\n";
 
 /// 旧写法里 `theme` 写的外观；新写法（或没写）为 `None`。
 fn legacy_appearance(document: &DocumentMut) -> Option<Appearance> {
@@ -701,10 +706,21 @@ fn migrate_legacy_theme(document: &mut DocumentMut, old: Appearance) {
 /// 取（没有就建）分节 `section`，`code.wubi86` 这样带点的是嵌套分节。
 /// 一律建成标准表：否则 toml_edit 会写成顶层的行内表 `predict = { enabled = true }`；
 /// 嵌套时外层是隐式的，文件里只出现 `[code.wubi86]`、不多出一个空的 `[code]`。
+/// 用户手写的行内表（`fuzzy = { z_zh = true }`）原样转成标准表，同节其余的键都留着。
 fn section_table<'a>(document: &'a mut DocumentMut, section: &str) -> &'a mut toml_edit::Table {
     let mut table = document.as_table_mut();
     let mut parts = section.split('.').peekable();
     while let Some(part) = parts.next() {
+        if let Some(item) = table.get_mut(part).filter(|item| item.is_inline_table()) {
+            if let Ok(mut child) = std::mem::take(item).into_table() {
+                child.set_implicit(parts.peek().is_some());
+                *item = toml_edit::Item::Table(child);
+            }
+            // `fuzzy = {` 里键后的空格属于行内写法，留着会写出 `[fuzzy ]`。
+            if let Some(mut key) = table.key_mut(part) {
+                key.leaf_decor_mut().clear();
+            }
+        }
         if !table.get(part).is_some_and(|item| item.is_table()) {
             let mut child = toml_edit::Table::new();
             child.set_implicit(parts.peek().is_some());

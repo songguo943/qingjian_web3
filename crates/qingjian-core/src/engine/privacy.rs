@@ -89,6 +89,7 @@ impl Engine {
             return;
         }
         self.private = combined;
+        self.chain.reset();
         self.learner.set_private(combined);
         self.logger.set_muted(combined);
         if combined {

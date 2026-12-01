@@ -6,7 +6,7 @@
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use qingjian_platform::logs::daily::{self, KEEP_DAYS};
 use windows::Win32::Foundation::SYSTEMTIME;
@@ -14,10 +14,21 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 
 const PREFIX: &str = "tsf";
 
+/// 是否允许写 DLL 排查日志：由 Server 下发的 `[general] log_level = "debug"` 决定，缺省关。
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
 /// 本进程上次写日志的日子（自 1970 起的天数）；换了天才清一次旧文件。
 static LAST_DAY: AtomicU32 = AtomicU32::new(0);
 
+/// 更新 DLL 日志开关（来自 Server 的 `InputSettings::tsf_log`）。
+pub(crate) fn set_enabled(enabled: bool) {
+    ENABLED.store(enabled, Ordering::Relaxed);
+}
+
 pub(crate) fn log(message: &str) {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
     let Some(dir) = dir() else { return };
     let t = unsafe { GetLocalTime() };
     let day = day_number(&t);
@@ -33,6 +44,18 @@ pub(crate) fn log(message: &str) {
         return;
     };
     let _ = writeln!(file, "{} [pid {}] {message}", now(&t), std::process::id());
+}
+
+/// 日志里怎么写一个键。可打印字符只记类别、不记是哪个，虚拟键码也不记（字母键的键码就是那个字母）：
+/// 一串收键日志连起来就是用户打的内容。功能键（回车、退格、方向键、带 Ctrl 的组合）记虚拟键码，排查要用。
+pub(crate) fn key_label(virtual_key: u32, character: Option<char>) -> String {
+    match character.filter(|c| !c.is_control()) {
+        Some(c) if c.is_alphabetic() => "letter".to_owned(),
+        Some(c) if c.is_numeric() => "digit".to_owned(),
+        Some(c) if c.is_whitespace() => "space".to_owned(),
+        Some(_) => "symbol".to_owned(),
+        None => format!("vk={virtual_key}"),
+    }
 }
 
 fn file_name(t: &SYSTEMTIME) -> String {
@@ -58,4 +81,19 @@ fn dir() -> Option<PathBuf> {
 /// 自 1970-01-01 起的天数，日期比较用。
 fn day_number(t: &SYSTEMTIME) -> u32 {
     daily::days_from_civil(i64::from(t.wYear), u32::from(t.wMonth), u32::from(t.wDay))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::key_label;
+
+    #[test]
+    fn printable_keys_are_logged_by_kind_only() {
+        assert_eq!(key_label(0x41, Some('a')), "letter");
+        assert_eq!(key_label(0x31, Some('1')), "digit");
+        assert_eq!(key_label(0x39, Some('(')), "symbol");
+        assert_eq!(key_label(0x20, Some(' ')), "space");
+        assert_eq!(key_label(0x0D, Some('\r')), "vk=13");
+        assert_eq!(key_label(0x25, None), "vk=37");
+    }
 }

@@ -1,4 +1,4 @@
-//! 侧栏的线性图标：16 单位见方的网格上画，1.5 单位线宽、圆头圆角，按 `size` 缩放。
+//! 侧栏与工具栏的线性图标：16 单位见方的网格上画，1.5 单位线宽、圆头圆角，按 `size` 缩放。
 
 use bamboo_slip::{Canvas, Color, Icon};
 
@@ -20,6 +20,9 @@ pub enum Glyph {
     Experimental,
     About,
     Search,
+    Translate,
+    Back,
+    Forward,
 }
 
 impl Icon for Glyph {
@@ -32,6 +35,9 @@ impl Icon for Glyph {
             fills: Vec::new(),
         };
         match self {
+            // 工具栏的前后箭头
+            Glyph::Back => pen.line(&[(10.0, 3.0), (5.0, 8.0), (10.0, 13.0)]),
+            Glyph::Forward => pen.line(&[(6.0, 3.0), (11.0, 8.0), (6.0, 13.0)]),
             // 候选窗：窗框里一条高亮行
             Glyph::Candidates => {
                 pen.round_rect(1.75, 2.75, 12.5, 10.5, 2.0, false);
@@ -173,6 +179,15 @@ impl Icon for Glyph {
             Glyph::Search => {
                 pen.circle(7.0, 7.0, 4.75, false);
                 pen.line(&[(10.5, 10.5), (14.0, 14.0)]);
+            }
+            // 「文」：点、横、交叉的撇捺；「A」：两条斜边与一横，压在右下
+            Glyph::Translate => {
+                pen.line(&[(4.75, 1.5), (4.75, 2.75)]);
+                pen.line(&[(1.5, 3.5), (8.0, 3.5)]);
+                pen.line(&[(2.75, 3.75), (7.75, 9.0)]);
+                pen.line(&[(6.75, 3.75), (1.75, 9.0)]);
+                pen.line(&[(8.5, 14.5), (11.5, 7.0), (14.5, 14.5)]);
+                pen.line(&[(9.6, 11.75), (13.4, 11.75)]);
             }
         }
         let width = 1.5 * pen.unit;

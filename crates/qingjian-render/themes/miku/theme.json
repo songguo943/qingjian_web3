@@ -11,6 +11,7 @@
     "fresh": "#1fa8b8",
     "faint": "#a9b6c2",
     "cloud": "#27c9da",
+    "diff": "#e64980",
     "ink": "#142c3b",
     "cyan": "#27c9da",
     "pink": "#f293c5",
@@ -76,8 +77,8 @@
     "miku-word": {
       "type": "frame", "children": [
         { "type": "icon", "icon": "cloud", "when": "cloud", "size": 14, "height": 24, "color": "@cloud", "margin": [0, 4, 0, 0] },
-        { "type": "text", "bind": "text", "when": "cloud", "font": "candidate", "color": "@cloud" },
-        { "type": "text", "bind": "text", "when": "!cloud", "font": "candidate", "color": "@text" },
+        { "type": "text", "bind": "text", "when": "cloud", "font": "candidate", "color": "@cloud", "diff": "@diff" },
+        { "type": "text", "bind": "text", "when": "!cloud", "font": "candidate", "color": "@text", "diff": "@diff" },
         { "type": "text", "bind": "code", "when": "code", "font": "annotation", "color": "@gloss", "margin": [7, 0, 0, 3] }
       ]
     },
@@ -115,12 +116,19 @@
       ]
     },
 
+    "miku-page-previous": { "type": "icon", "icon": "chevron-left", "size": 9, "height": 14, "color": "@gloss", "action": "previous_page" },
+    "miku-page-next": { "type": "icon", "icon": "chevron-right", "size": 9, "height": 14, "color": "@gloss", "action": "next_page" },
+
     "miku-pager": {
       "type": "frame", "when": "page", "margin": [0, 0, 0, "auto"], "align_self": "center", "children": [
-        { "type": "frame", "width": 16, "height": 16, "opacity": 0.5, "fill": { "image": "images/chevron-left.svg" } },
-        { "type": "frame", "width": 16, "height": 16, "fill": { "image": "images/chevron-right.svg" } }
+        { "type": "use", "component": "miku-pager-previous", "when": "page.previous" },
+        { "type": "use", "component": "miku-pager-previous", "when": "!page.previous", "opacity": 0.5 },
+        { "type": "use", "component": "miku-pager-next", "when": "page.next" },
+        { "type": "use", "component": "miku-pager-next", "when": "!page.next", "opacity": 0.5 }
       ]
     },
+    "miku-pager-previous": { "type": "frame", "width": 16, "height": 16, "action": "previous_page", "fill": { "image": "images/chevron-left.svg" } },
+    "miku-pager-next": { "type": "frame", "width": 16, "height": 16, "action": "next_page", "fill": { "image": "images/chevron-right.svg" } },
 
 
     "miku-status-cell": {
@@ -195,7 +203,13 @@
           { "type": "repeat", "bind": "candidates", "component": "miku-row" }
         ] },
         { "type": "frame", "when": "candidates", "align_self": "stretch", "margin": [2, 0, 0, 0], "children": [
-          { "type": "text", "bind": "page", "font": "annotation", "color": "@gloss", "margin": [14, 0, 0, 8] },
+          { "type": "frame", "when": "page", "gap": 3, "margin": [14, 0, 0, 8], "children": [
+          { "type": "use", "component": "miku-page-previous", "when": "page.previous" },
+          { "type": "use", "component": "miku-page-previous", "when": "!page.previous", "opacity": 0.5 },
+          { "type": "text", "bind": "page", "font": "annotation", "color": "@gloss" },
+          { "type": "use", "component": "miku-page-next", "when": "page.next" },
+          { "type": "use", "component": "miku-page-next", "when": "!page.next", "opacity": 0.5 }
+        ] },
           { "type": "text", "text": "01", "font": "number", "color": "@pink", "margin": [0, 2, 0, "auto"] }
         ] },
 
@@ -220,5 +234,19 @@
         { "type": "repeat", "bind": "cells", "component": "miku-status-cell" }
       ]
     }
+  },
+
+  // 面板的底与候选窗同一张九宫格，切角的图不用圆角
+  "panel": {
+    "label_font": "ui",
+    "item_font": { "base": "candidate", "size": 24, "line_height": 30 },
+    "padding": 14, "radius": 0, "cell_radius": 8,
+    "background": { "image": "images/panel-vertical.svg", "slice": [20, 50, 16, 14] },
+    "text": "@ink", "label": "@gloss", "hint": "@faint",
+    "pill_fill": "@cyan", "pill_text": "#ffffff",
+    "underline_color": "@pink", "divider": "@divider",
+    "highlight": { "linear": 100, "stops": ["#92e3e9", "#a9ebef"] },
+    "close_fill": "@accent", "close_icon": "@icon",
+    "effects": [{ "type": "drop-shadow", "y": 4, "blur": 10, "color": "#27c9da38" }]
   }
 }

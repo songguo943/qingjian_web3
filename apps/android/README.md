@@ -15,12 +15,12 @@ Kotlin 的 `InputMethodService` 壳 + Rust 的 `libqingjian_android.so`。Androi
 - `app/`：Android 应用模块，包名 `app.qingjian.inputmethod`，按职责分包，同一职能的再分子包：
   - `core/`：JNI 封装（`Native` / `Engine`，「青简翻译」用的轻量句柄 `TranslationEngine`）与首次启动解随包数据（`BundledData`）；`frame/` 帧的数据类，`strip/` 画好的一帧候选条（位图 + 分界 + 可点区域），
     `store/` 不要句柄的数据（面板目录、剪贴板与常用语、双拼方案、主题与预览图、统计、生词本）。
-  - `service/`：`QingjianInputMethodService` 只管生命周期、设置与视图，`InputPanel` 拼出整块视图；
+  - `service/`：`QingjianInputMethodService` 只管生命周期、设置与视图，`InputPanel` 拼出整块视图，`GameMode` 游戏键盘（`GameFrame` 是它的浮层），`CloudServices` 把云联想、释义兜底、快捷翻译与语音识别的配置交给引擎；
     `input/` 是输入逻辑：`Composer`（键 → Engine 操作 → 输入框）、`Language` 输入语言、`EditorKind` 哪些输入框不过引擎、`EnterLabel` 回车键文字。
   - `keyboard/`：自绘键盘。`KeyboardView` 管触摸，`SideColumn` 九宫格拼音列，`BottomActionsView` 全面屏底部操作条，`Haptics` 震动，`SwipeTrail` 一笔滑行的判定、轨迹与交 Rust 的 JSON；
     `layout/` 键位与排版（`Key`、`KeyboardLayout` 键位表、`KeyboardMetrics`），`paint/` 绘制（`KeyPainter`、`KeyIcons`）。
   - `theme/`：配色。`Palette` 键盘与面板（由 Rust 按设置里的主题推出来），`Appearance` 深浅色，`TextSize` 候选字号档，`AppColors` App 页面（不跟主题）。
-  - `panel/`：盖住候选条与键盘的面板。`FunctionPanel` / `KeyboardPickerPanel` / `CatalogPanel`（符号与表情）各一种，`PanelKind` 面板种类，`PanelActions` 是面板能做的事（服务实现）；
+  - `panel/`：盖住候选条与键盘的面板。`FunctionPanel` / `ToolbarPanel`（定制工具栏）/ `KeyboardPickerPanel` / `CatalogPanel`（符号与表情）各一种，`PanelKind` 面板种类，`PanelActions` 是面板能做的事（服务实现）；
     `base/` 是共用的底子（`PanelView` 表头与滚动、`Tabs`、`ScrollState`、`Ink` 画笔、`PanelIcons`），`clipboard/` 剪贴板与常用语（`ClipboardPanel`、拆词 `PiecesPanel`），
     `editor/` 浮在键盘上方接管打字的编辑条（`FloatingEditor`、常用语编辑框 `PhraseEditor`）。
     `VoicePanel` 是说话时盖上的语音面板。
@@ -30,8 +30,8 @@ Kotlin 的 `InputMethodService` 壳 + Rust 的 `libqingjian_android.so`。Androi
   - `candidates/`：键盘上方那一条。`CandidateBarView` 在三种样子之间切：`CandidateStrip` 候选（贴 `StripSource` 给的位图，拼音行钉住、候选随滚动）、
     `Toolbar` 工具栏（浮在键盘上的圆角卡片，面板表头同样是浮起卡片）、`ResizeHandle` 调高度手柄。
   - `popup/`：`ChoicePopup` 长按气泡，候选条（译词）与数字键（字母 / 数字）共用。
-  - `settings/`：`Settings` 设置快照与 `BottomAction`；App 各页分三块：`home/` 启动页（`MainActivity` + 三个 `AppPage`：`HomePage` / `VocabularyPage` / `MePage`），
-    `page/` 二级页（`KeyboardSettingsActivity` / `AppearanceActivity` / `DictionariesActivity` / `StatsActivity` / `AdvancedActivity` / `AboutActivity` / `VoiceSettingsActivity` 继承 `PageActivity`），`widget/` 控件积木（`SettingsWidgets`、`TabBar`、`Wash` 渐变底、`BarChart` 柱状图、`ThemePreview` 主题预览）。
+  - `settings/`：`Settings` 设置快照、`BottomAction` 与工具栏能放的 `ToolbarTool`；App 各页分三块：`home/` 启动页（`MainActivity` 只有 `HomePage` 一页，另有生词本的 `VocabularyPage`），
+    `page/` 二级页（`InputSettingsActivity` / `CandidatesActivity` / `KeyboardSettingsActivity` / `AppearanceActivity` / `DictionariesActivity` / `StatsActivity` / `AdvancedActivity` / `AboutActivity` / `VoiceSettingsActivity` 等继承 `PageActivity`；`VocabularyActivity` 装生词本），`widget/` 控件积木（`SettingsWidgets`、`Screen` 大标题可收起的一屏、`Sheet` 底部选项单（单选、多选、填字、确认、动作列表）、`Notice` 屏幕中间的提示条、`Slider` 滑杆、`Wash` 纯色底、`BarChart` 柱状图、`ThemePreview` 主题预览）。App 的控件都自己画，不用安卓原生的对话框、开关与提示。
 
 ## 构建
 
@@ -44,6 +44,7 @@ echo "sdk.dir=$HOME/Library/Android/sdk" > apps/android/local.properties
 
 cd apps/android
 ./gradlew installDebug        # 编 .so、放随包数据、打包、装到连着的设备
+./gradlew installDebug -PsideBySide  # 手机上装着发版签名的包时并排装（包名多 .dev、叫「青简测试」），不用卸载、不丢数据
 adb logcat -s qingjian        # Rust 侧日志
 ```
 

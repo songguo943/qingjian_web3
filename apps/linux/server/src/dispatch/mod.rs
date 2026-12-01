@@ -8,7 +8,9 @@ mod linux;
 mod message;
 mod reload;
 mod rescore;
+mod schemes;
 mod session;
+mod trace;
 mod translate;
 
 use self::composed::Composed;
@@ -19,7 +21,9 @@ use self::rescore::{ModelLoader, RescoreState};
 use self::session::SessionInfo;
 use self::translate::Translation;
 use qingjian_core::Engine;
+use qingjian_platform::logs::CompositionTrace;
 use qingjian_platform::protocol::{ClientMessage, ServerMessage, SessionId};
+use qingjian_platform::{Scheme, SchemeSlot};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -81,6 +85,13 @@ pub struct Router {
 
     /// 配置热加载；没开（测试）为 `None`。
     reload: Option<ConfigReload>,
+
+    scheme_slot: SchemeSlot,
+
+    scheme: Scheme,
+
+    /// 正在进行的这段组句的按键账；没在组句为 `None`。
+    trace: Option<CompositionTrace>,
 }
 
 impl Router {
@@ -108,11 +119,14 @@ impl Router {
             model_loader: None,
             rescore: RescoreState::default(),
             reload: None,
+            scheme_slot: SchemeSlot::default(),
+            scheme: Scheme::Pinyin,
+            trace: None,
         }
     }
     /// 一条客户端消息；无需答复的通知返回 None。
     pub fn handle(&mut self, message: ClientMessage) -> Option<ServerMessage> {
-        let response = self.dispatch(message);
+        let response = self.traced(message);
         if self.last_flush.elapsed() >= LEARNING_FLUSH_INTERVAL {
             self.flush_learning();
         }

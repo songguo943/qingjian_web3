@@ -2,10 +2,14 @@
 //! release 编成 GUI 子系统（登录自启静默跑，日志走文件）；debug 保留控制台看 stderr。
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod panic_log;
+
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use qingjian_core::{Engine, Language};
-use qingjian_platform::{Config, ConfigError, LogLevel, resources};
+use qingjian_platform::pronunciations::ENGLISH_PRONUNCIATIONS_FILE;
+use qingjian_platform::{Config, ConfigError, LogLevel, UserDirs, resources};
 use qingjian_windows_server::assembly::{glossary_file, learning_language};
 use qingjian_windows_server::{
     AssemblySpec, LanguageModelFiles, Router, RouterConfig, ServerError, assembly, dispatch,
@@ -157,10 +161,10 @@ fn attach_parent_console() {
 #[cfg(not(windows))]
 fn attach_parent_console() {}
 
-fn main() {
+fn main() -> ExitCode {
     let mut arguments = std::env::args().skip(1);
     if arguments.next().as_deref() == Some(qingjian_render::preview::FLAG) {
-        std::process::exit(theme_preview(arguments.next()));
+        return ExitCode::from(u8::try_from(theme_preview(arguments.next())).unwrap_or(1));
     }
     load_env();
 
@@ -168,9 +172,16 @@ fn main() {
     let template = write_config_template();
     let config = load_config();
     let _log_guard = init_logging(&config);
+    panic_log::install();
+    tracing::info!(pid = std::process::id(), "Server process started");
+    #[cfg(windows)]
+    let Some(_instance) = qingjian_windows_server::ipc::instance::Instance::acquire() else {
+        tracing::info!("another qingjian-server is already running, exiting");
+        return ExitCode::SUCCESS;
+    };
     match template {
-        Some(Ok(true)) => tracing::info!("已写出配置模板"),
-        Some(Err(error)) => tracing::warn!(%error, "写配置模板失败"),
+        Some(Ok(true)) => tracing::info!("config template written"),
+        Some(Err(error)) => tracing::warn!(%error, "failed to write config template"),
         _ => {}
     }
     let language = learning_language(&config);
@@ -179,10 +190,15 @@ fn main() {
     let dict = std::env::var_os("QINGJIAN_DICT")
         .map(PathBuf::from)
         .unwrap_or_else(|| default_dict(&root));
+    let user = qingjian_platform::dirs::user_dirs();
+    if let Some(user) = &user {
+        user.prepare();
+    }
+    let downloads = user.as_ref().map(UserDirs::downloads);
     let glossary_path = language.and_then(|language| {
         std::env::var_os("QINGJIAN_GLOSSARY")
             .map(PathBuf::from)
-            .or_else(|| glossary_file(&root, language))
+            .or_else(|| glossary_file(&root, downloads.as_deref(), language))
             .filter(|path| path.is_file())
     });
     let glossary = language.zip(glossary_path);
@@ -190,8 +206,9 @@ fn main() {
     let bundled_codes_dir = Some(root.join("data/generated/codes")).filter(|dir| dir.is_dir());
     let spec = AssemblySpec {
         glossary: glossary.clone(),
-        english_glossary: glossary_file(&root, Language::Chinese),
-        english: generated(&root, "english.tsv"),
+        english_glossary: glossary_file(&root, downloads.as_deref(), Language::Chinese),
+        english: generated(&root, "english.qj"),
+        english_ipa: generated(&root, ENGLISH_PRONUNCIATIONS_FILE),
         emoji: ["emoji-zh.tsv", "emoji-en.tsv"]
             .into_iter()
             .filter_map(|name| asset(&root, &format!("emoji/{name}")))
@@ -202,72 +219,113 @@ fn main() {
         bundled_codes_dir: bundled_codes_dir.clone(),
         bundled_schemes_dir: dispatch::find_bundled_schemes(&root),
         aux_code: config.aux_code.clone(),
-        levels_dir: Some(root.join("assets/levels")),
-        user_dir: user_dir(),
+        user: user.clone(),
         input_log: config.general.input_log,
         ..AssemblySpec::new(&dict)
     };
     let mut engine = match assemble_with_fallback(spec, &root) {
         Ok(engine) => engine,
         Err(error) => {
-            tracing::error!(%error, "样例词库也装配失败");
-            std::process::exit(1);
+            tracing::error!(%error, "sample dictionary failed to assemble too");
+            return ExitCode::FAILURE;
         }
     };
-    engine.set_fuzzy(config.fuzzy);
+    engine.set_fuzzy(config.fuzzy.clone());
     // Windows 端此前漏装 custom_phrases（macOS 端 apply_config 有）；失败只记日志不阻塞启动
     if let Err(error) = engine.set_custom_phrases(config.custom_phrases.clone()) {
-        tracing::warn!(%error, "自定义短语配置未应用");
+        tracing::warn!(%error, "custom phrase config not applied");
     }
     // 拼音侧与形码侧在 `configure_schemes` 里一起装配（双拼 / 注音 / 混输都在那）
     engine.set_traditional(config.general.traditional());
     engine.set_learning(config.general.learning);
+    engine.set_auto_phrase(config.auto_phrase.enabled, config.auto_phrase.max_chars);
     engine.set_mode_keys(config.shortcut.mode);
     engine.set_aux_code_key(config.general.aux_code_key(), config.general.page_keys());
     engine.set_aux_keep_empty(config.general.aux_code_keep_empty);
     engine.set_aux_enabled(config.aux_code.enabled);
     engine.set_aux_show(config.general.aux_code_show);
+    engine.set_aux_weighting(config.general.aux_code_weighting);
     engine.set_show_tones(config.general.show_tones);
+    engine.set_calendar_shortcuts_first(config.general.calendar_shortcuts_first);
     engine.set_chinese_first(config.general.chinese_first);
+    engine.set_spelling_correction(config.general.spelling_correction);
+    engine.set_zero_initial_abbreviation(config.general.zero_initial_abbreviation);
     engine.set_emoji_limit(usize::from(config.general.emoji.get()));
     engine.set_kaomoji_limit(usize::from(config.general.kaomoji.get()));
     engine.set_symbol_limit(usize::from(config.general.symbols.get()));
     engine.set_english_in_chinese(config.general.english_in_chinese);
+    engine.set_show_english_pronunciation(config.general.show_english_pronunciation);
     engine.set_english_max_in_chinese(config.general.english_max_in_chinese());
     engine.set_english_min_position(config.general.english_min_position());
     engine.set_strict_match(config.general.strict_match);
     engine.set_adaptive_learning(config.general.adaptive_learning);
     engine.set_shift_letter_compose(config.general.shift_letter.compose());
     engine.set_auto_space(config.general.auto_space);
+    engine.set_half_width_symbols(&config.general.half_width_symbols);
     engine.set_shuangpin_raw_preedit(config.general.shuangpin_raw_preedit);
+    engine.set_shuangpin_raw_window(config.general.shuangpin_raw_window);
+    engine.set_shuangpin_full_pinyin(config.general.shuangpin_full_pinyin);
     engine.set_hold_selections(config.general.hold_selections);
     engine.set_context_memory(config.model.context_memory_seconds);
     engine.log_session(env!("CARGO_PKG_VERSION"), "windows");
-    let usage_path = user_dir().map(|dir| dir.join(qingjian_predict::API_USAGE_FILE));
+    let usage_path = user
+        .as_ref()
+        .map(|user| user.records().join(qingjian_predict::API_USAGE_FILE));
+    qingjian_windows_server::clipboard_process::sync(config.clipboard.enabled);
     dispatch::attach_cloud(&mut engine, &config.predict, usage_path);
     let router_config = RouterConfig::from(&config);
     let mut router = Router::new(engine, router_config.clone());
+    let vietnamese_words = generated(&root, "vietnamese.qj").and_then(|path| {
+        match qingjian_dictionary::WordList::from_path(&path) {
+            Ok(words) => Some(words),
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "vietnamese word list unreadable");
+                None
+            }
+        }
+    });
+    router.set_vietnamese_words(vietnamese_words);
+    let vietnamese_glossary = generated(&root, "vietnamese-chinese.qj").and_then(|path| {
+        match qingjian_translate::Glossary::from_path(Language::Chinese, &path) {
+            Ok(bundled) => {
+                let personal = user.as_ref().map_or_else(
+                    || qingjian_translate::PersonalGlossary::in_memory(Language::Chinese),
+                    |user| {
+                        qingjian_translate::PersonalGlossary::open(
+                            Language::Chinese,
+                            user.learning().join("user-glossary-input-vi-zh.tsv"),
+                        )
+                    },
+                );
+                Some(qingjian_translate::LayeredTranslator::new(
+                    bundled, personal,
+                ))
+            }
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "vietnamese-chinese glossary unreadable");
+                None
+            }
+        }
+    });
+    router.set_vietnamese_glossary(vietnamese_glossary);
     router.configure_local_model(
         dispatch::ModelDirs {
-            user: user_dir(),
+            downloaded: user.as_ref().map(UserDirs::models),
             bundled_root: root.clone(),
         },
         &config.model,
     );
     router.configure_schemes(&config, dispatch::find_bundled_schemes(&root));
     if let Some(path) = config_path() {
-        let user = user_dir();
         router.watch_config(
             &config,
             path,
             root.clone(),
             dispatch::DataDirs {
-                user_root: user.clone(),
+                user: user.clone(),
                 bundled_dicts: bundled_dicts_dir,
                 bundled_codes: bundled_codes_dir,
                 bundled_schemes: dispatch::find_bundled_schemes(&root),
-                user_dicts: assembly::user_dicts_dir(user.as_deref()),
-                user_codes: assembly::user_codes_dir(user.as_deref()),
             },
         );
     }
@@ -286,10 +344,33 @@ fn main() {
         model = config.model.name.key(),
         model_enabled = config.model.enabled,
         sessions = router.session_count(),
-        "青简 Windows Server 就绪"
+        "Qingjian Windows Server ready"
     );
 
-    serve(router);
+    #[cfg(windows)]
+    if let Some(mb) = working_set_mb() {
+        tracing::info!(mb, "process working set");
+    }
+
+    let code = serve(router);
+    tracing::info!(pid = std::process::id(), ?code, "Server process stopped");
+    code
+}
+
+/// 当前进程的工作集（MB），启动后记一条，方便对内存账。
+#[cfg(windows)]
+fn working_set_mb() -> Option<u64> {
+    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb)
+            .as_bool()
+            .then_some((counters.WorkingSetSize / (1024 * 1024)) as u64)
+    }
 }
 
 /// 日志目录 `%LOCALAPPDATA%\Qingjian\logs` 给 AppContainer 应用（任务栏搜索 / 设置）写权限：
@@ -317,7 +398,8 @@ fn grant_appcontainer_log_access() {
 
 /// 起 UI 线程作为候选窗口 / 状态条的输出端（失败退化为不画），再在命名管道上服务到进程结束。
 #[cfg(windows)]
-fn serve(mut router: Router) {
+fn serve(mut router: Router) -> ExitCode {
+    use qingjian_platform::pipe::{LEGACY_PIPE_NAME, UserSid, pipe_name};
     use qingjian_windows_server::ipc::{Work, pipe};
     use qingjian_windows_server::ui::UiHandle;
     grant_appcontainer_log_access();
@@ -340,15 +422,27 @@ fn serve(mut router: Router) {
             router.set_candidate_sink(Box::new(ui.clone()));
             router.set_status_sink(Box::new(ui));
         }
-        Err(error) => tracing::error!(%error, "UI 线程启动失败，将不显示候选框 / 状态条"),
+        Err(error) => {
+            tracing::error!(%error, "UI thread failed to start, no candidate window or status bar")
+        }
     }
-    if let Err(error) = pipe::serve_pipe(pipe::DEFAULT_PIPE_NAME, &mut router, work_tx, work_rx) {
-        tracing::error!(%error, "命名管道服务退出");
-        std::process::exit(1);
+    let name = match UserSid::current().and_then(|me| pipe_name(&me)) {
+        Ok(name) => name,
+        Err(error) => {
+            tracing::error!(%error, "Cannot derive the named pipe name from the user token");
+            return ExitCode::FAILURE;
+        }
+    };
+    let legacy = Some(LEGACY_PIPE_NAME);
+    if let Err(error) = pipe::serve_pipe(&name, legacy, &mut router, work_tx, work_rx) {
+        tracing::error!(%error, "Named pipe service stopped");
+        return ExitCode::FAILURE;
     }
+    ExitCode::SUCCESS
 }
 
 #[cfg(not(windows))]
-fn serve(_router: Router) {
+fn serve(_router: Router) -> ExitCode {
     tracing::warn!("命名管道传输仅 Windows 提供；本平台只装配 Engine 供测试");
+    ExitCode::SUCCESS
 }

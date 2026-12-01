@@ -2,12 +2,14 @@ package app.qingjian.inputmethod.service.input
 
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.inputmethod.InputConnection
 import app.qingjian.inputmethod.core.Engine
 import app.qingjian.inputmethod.core.InputOptions
 import app.qingjian.inputmethod.core.frame.Candidate
 import app.qingjian.inputmethod.core.frame.Frame
+import app.qingjian.inputmethod.keyboard.ShiftState
 import app.qingjian.inputmethod.keyboard.layout.Key
 import app.qingjian.inputmethod.keyboard.layout.KeyboardLayout
 import app.qingjian.inputmethod.settings.Settings
@@ -23,8 +25,8 @@ class Composer(private val engine: Engine, private val host: Host) {
     interface Host {
         val connection: InputConnection?
 
-        /** Shift 亮着；出过一个大写字母后由这边熄掉。 */
-        var shifted: Boolean
+        /** Shift 的状态；单次的出过一个大写字母后由这边熄掉。 */
+        var shift: ShiftState
 
         fun sendKey(keyCode: Int)
 
@@ -51,13 +53,28 @@ class Composer(private val engine: Engine, private val host: Host) {
     /** 上一帧的 preedit，非空即在组句。 */
     private var preedit = ""
 
+    /** 这段组句里最近交给输入框的几版 preedit（新的在后），重启输入后认输入框里停在哪一版，见 [resume]。 */
+    private val sentPreedits = ArrayDeque<String>()
+
+    /** 重启输入后输入框里的组合文字标记没了，下次改输入框前要先删掉留在框里的拼音，见 [resume]。 */
+    private var composingLost = false
+
     private var pinyinChoices: List<String> = emptyList()
 
     /** 候选条上是补全（邮箱后缀），见 [refreshCompletions]。 */
     private var completing = false
 
+    /** 删除键按下时在组句（见 [onBackspaceDown]）。 */
+    private var backspaceComposing = false
+
+    /** 删除键按下时光标前的文字，上划清空的撤销用；组句中为 null。 */
+    private var beforeBackspace: String? = null
+
     /** 这个输入框不过引擎，见 [wantsDirectInput]。 */
     var directInput = false
+
+    /** 网址框：标点不转全角、敲标点时原样落下字母，见 [wantsPlainPunctuation]。 */
+    var plainPunctuation = false
 
     /** 私密输入（不学习、不记统计与生词、不发云端），见 [wantsPrivacy]；引擎没装好时先记着，装好了在 [onEngineReady] 里补。 */
     var privateInput = false
@@ -82,6 +99,11 @@ class Composer(private val engine: Engine, private val host: Host) {
     /** 日语罗马音：敲的字母进 Core 的罗马音缓冲区，不经拼音引擎。 */
     val japanese: Boolean get() = language == Language.JAPANESE
 
+    private val english: Boolean get() = language == Language.ENGLISH
+
+    /** 上次点 Shift 的时刻，两次点得够近就锁定。 */
+    private var lastShiftTap = 0L
+
     /** 键盘停在哪一页：字母、常用符号页（英文 !?#）、数字键盘（123）。 */
     enum class Page { LETTERS, SYMBOLS, NUMBERS }
 
@@ -105,6 +127,9 @@ class Composer(private val engine: Engine, private val host: Host) {
 
     /** 九宫格只管中文；英文模式退回全键盘。 */
     val nineKey: Boolean get() = layout == Settings.Layout.NINE_KEY && chinese
+
+    /** 十四键同样只管中文；引擎里与九宫格是同一个方案，只换并键的码。 */
+    val fourteenKey: Boolean get() = layout == Settings.Layout.FOURTEEN_KEY && chinese
 
     /** 注音（大千）同样只管中文，英文退回全键盘。 */
     val zhuyin: Boolean get() = layout == Settings.Layout.ZHUYIN && chinese
@@ -138,32 +163,61 @@ class Composer(private val engine: Engine, private val host: Host) {
     /** 组句处在算式（`v1+2`）或码点里，见 [Frame.expression]。 */
     private var expression = false
 
+    /** 这段组句在单字模式，见 [Frame.singleChars]。 */
+    var singleChars = false
+        private set
+
     /** 上一帧的候选。 */
     private var candidates: List<Candidate> = emptyList()
 
-    /** 滑完一笔（[input] 是轨迹与键位的 JSON）：同点字母，组句时解出的字母进组句，字母直接上屏时上屏解出的整串（Shift 亮着首字母大写）。 */
+    /**
+     * 滑完一笔（[input] 是轨迹与键位的 JSON）：同点字母，组句时解出的字母进组句，
+     * 字母直接上屏时上屏解出的整串（Shift 单次首字母大写，锁定全大写）。
+     */
     fun onSwipe(input: String) {
-        if (composing || (engine.ready && composesLetters && !host.shifted)) {
+        if (composing || (engine.ready && composesLetters && !host.shift.on)) {
             apply(engine.swipe(input))
             return
         }
         val letters = engine.decodeSwipe(input)
         if (letters.isEmpty()) return
-        commit(if (host.shifted) letters.replaceFirstChar { it.uppercase() } else letters)
-        host.shifted = false
+        commit(
+            when (host.shift) {
+                ShiftState.LOCKED -> letters.uppercase()
+                ShiftState.ONCE -> letters.replaceFirstChar { it.uppercase() }
+                ShiftState.OFF -> letters
+            },
+        )
+        consumeShift()
     }
 
-    fun onKey(key: Key) {
+    fun onKey(key: Key, repeat: Boolean = false) {
+        // 候选条上放着电话邮箱、上屏后联想词或「撤销」时，删除、重输先只收起它们，不动输入框里的字
+        if ((key == Key.Backspace || key == Key.Clear) && !composing && completing && engine.hasOffer()) {
+            apply(engine.clear())
+            return
+        }
         when (key) {
             is Key.Letter -> when {
-                composing || (engine.ready && composesLetters && !host.shifted) ->
+                // 英文的大小写跟着敲的走（`Compa` 出 Company），验证码这类大小写混着的串也在组句里敲
+                english && (composing || (engine.ready && composesLetters)) -> {
+                    apply(engine.push((if (host.shift.on) key.char.uppercaseChar() else key.char).code))
+                    consumeShift()
+                }
+
+                composing || (engine.ready && composesLetters && !host.shift.on) ->
                     apply(engine.push(key.char.code))
 
                 else -> {
-                    commit(if (host.shifted) key.label.uppercase() else key.label)
-                    host.shifted = false
+                    commit(if (host.shift.on) key.label.uppercase() else key.label)
+                    consumeShift()
                 }
             }
+
+            is Key.Pair -> if (engine.ready) apply(engine.push(key.code.code))
+
+            // 分词键只在组句中有意义
+            Key.Separator -> if (composing && engine.ready) apply(engine.push('\''.code))
 
             is Key.Zhuyin ->
                 if (engine.ready && !directInput) apply(engine.push(key.code.code)) else commit(key.label)
@@ -189,19 +243,38 @@ class Composer(private val engine: Engine, private val host: Host) {
                     !composing -> Unit
                     // 敲邮箱：@ 前的字母是用户名，原样落下，不顶首选
                     key.text == "@" && !zhuyin -> apply(engine.commitRaw())
+                    // 英文同空格：数字、标点前落下敲的字母，不换成候选（验证码、型号这类串不是词）
+                    english || plainPunctuation -> apply(engine.commitRaw())
                     else -> selectFirst()
                 }
                 // 中文标点键：Core 按设置转全角（引号成对、数字后的点保持半角）或原样
                 val punct = key.punct
-                commit(if (punct != null && chinese && !directInput) engine.punctuate(punct) else key.text)
+                commitSymbol(
+                    when {
+                        punct == null -> key.text
+                        // 网址框里中文键盘的「。」「，」也落半角
+                        plainPunctuation -> punct.toString()
+                        chinese && !directInput -> engine.punctuate(punct)
+                        else -> key.text
+                    },
+                    pairable = !plainPunctuation && !directInput,
+                )
             }
 
             Key.Clear -> if (composing) apply(engine.clear())
 
-            Key.Shift -> if (!composing) host.shifted = !host.shifted
+            // 拼音、日语组句里的大写字母另有含义，组句中只有英文能换大小写
+            Key.Shift -> if (!composing || english) toggleShift()
 
-            Key.Backspace ->
-                if (composing) apply(engine.backspace()) else host.sendKey(KeyEvent.KEYCODE_DEL)
+            Key.Backspace -> if (composing || (repeat && backspaceComposing)) {
+                // 组句还在，或者按住的那一笔是从组句里开始的：交给引擎判断（issue #932 ——
+                // 组句删空后的自动重复要停在输入法里，手一下一下点的照删）。
+                // 组句外起手的长按不走这里：引擎那边组句本来就是空的，交过去只回一帧空的，
+                // 后面自动重复的那几下就白删了，按住只删得掉第一个字。
+                apply(engine.backspace(repeat))
+            } else {
+                deleteBackward()
+            }
 
             is Key.Space -> when {
                 !composing -> commit(" ")
@@ -288,10 +361,16 @@ class Composer(private val engine: Engine, private val host: Host) {
         }
     }
 
-    /** 符号 / 表情面板里点的一格：组句中先顶首选再上屏。 */
+    /** 表情 / 剪贴板 / 常用语面板里点的一格：组句中先顶首选再上屏。 */
     fun commitPanelText(text: String) {
         if (composing) selectFirst()
         commit(text)
+    }
+
+    /** 符号面板里点的一格：组句中先顶首选，再按成对符号规则上屏。 */
+    fun commitPanelSymbol(text: String) {
+        if (composing) selectFirst()
+        commitSymbol(text, pairable = !plainPunctuation && !directInput)
     }
 
     /** 开始说话前：组句落下（同回车），识别出的字接在后面。 */
@@ -306,6 +385,14 @@ class Composer(private val engine: Engine, private val host: Host) {
 
     fun select(index: Int) = apply(engine.select(index))
 
+    /** 展开面板里点了「全部 / 单字」。 */
+    fun toggleSingleChars() = apply(engine.toggleSingleChars())
+
+    /** 点了拼音行第 [index] 个字之后：光标挪进拼音里，接着敲的字、退格都在那里。 */
+    fun moveCaret(index: Int) {
+        if (composing) apply(engine.moveCaret(index))
+    }
+
     fun selectTranslation(index: Int, sense: Int) = apply(engine.selectTranslation(index, sense))
 
     /** 拼音列：组句中点的是拼音（定下这个音节），平时点的是标点。 */
@@ -317,16 +404,17 @@ class Composer(private val engine: Engine, private val host: Host) {
     fun forget(index: Int) = apply(engine.forget(index))
 
     /**
-     * 长按气泡里选的字符。全键盘选小写 = 照常敲这个字母；九宫格组句中选小写 = 这一位就是这个字母
-     * （进缓冲区，和拼音列定音节一个道理）。其余（数字、大写、符号）先顶首选再上屏。
+     * 长按气泡里选的字符。全键盘选小写 = 照常敲这个字母；九宫格、十四键组句中选小写 = 这一位就是这个字母
+     * （进缓冲区，和拼音列定音节一个道理）。其余（数字、大写、符号）先顶首选再上屏；
+     * 角标里有全角写法的标点（`;` `?` 这些）同标点键一样交 Core 按设置转全角。
      */
     fun onKeyChoice(text: String) {
         val letter = text.singleOrNull()?.takeIf { it in 'a'..'z' }
         when {
             // 全键盘长按选小写 = 照常敲这个字母
-            letter != null && !nineKey -> onKey(Key.Letter(letter))
+            letter != null && !nineKey && !fourteenKey -> onKey(Key.Letter(letter))
             composing && letter != null && engine.ready -> apply(engine.push(letter.code))
-            else -> onKey(Key.Text(text))
+            else -> onKey(Key.Text(text, punct = text.singleOrNull()?.takeIf { it in FULL_WIDTH_HINTS }))
         }
     }
 
@@ -350,10 +438,10 @@ class Composer(private val engine: Engine, private val host: Host) {
         }
     }
 
-    /** 长按空格左右滑：不在组句时按方向键挪光标；组句中先把敲的字母原样落下再挪。 */
+    /** 按住空格左右滑：不在组句时按方向键挪光标。 */
     fun moveCursor(steps: Int) {
-        if (steps == 0) return
-        if (composing) settle()
+        // 组句中不响应：落下拼音再挪会把没选的字母上屏；拼音里的光标靠点拼音行挪（[moveCaret]）
+        if (steps == 0 || composing) return
         val code = if (steps < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
         repeat(abs(steps)) { host.sendKey(code) }
     }
@@ -371,26 +459,88 @@ class Composer(private val engine: Engine, private val host: Host) {
         host.showComposition("", frame.candidates)
     }
 
+    /**
+     * 删除键按下那一刻（删字之前）：组句中记下「这一下是在删拼音」，否则记下光标前的文字，
+     * 接着上划清空时撤销要连按下时删掉的那个字一起放回。
+     */
+    fun onBackspaceDown() {
+        backspaceComposing = composing
+        beforeBackspace = if (composing) null else host.connection?.getTextBeforeCursor(MAX_CLEAR, 0)?.toString()
+    }
+
+    /**
+     * 删除键上划：按下时在组句就只清拼音（删到没拼音了也不去动输入框里的字）；否则删掉光标前的文字（最多 [MAX_CLEAR] 个），
+     * 候选条上放「撤销」，点了原样放回。按下时那一下已经删的字（按键事件可能还没到应用）也算在撤销里。
+     */
+    fun clearBefore() {
+        if (backspaceComposing || composing) {
+            backspaceComposing = false
+            if (composing) apply(engine.clear())
+            return
+        }
+        val connection = host.connection ?: return
+        val remaining = connection.getTextBeforeCursor(MAX_CLEAR, 0)?.toString().orEmpty()
+        val removed = beforeBackspace?.takeIf { it.startsWith(remaining) } ?: remaining
+        beforeBackspace = null
+        if (remaining.isNotEmpty()) connection.deleteSurroundingText(remaining.length, 0)
+        if (removed.isNotEmpty()) apply(engine.cleared(removed))
+    }
+
     /** 组句中光标被点到别处：敲的字母原样落下，不留带 ' 的显示形式。 */
     fun onCursorMovedAway() {
         if (composing) settle()
     }
 
+    /**
+     * 同一个输入框重新开始输入（`restartInput`）时接着组句：有的应用每改一次内容就重启一次输入
+     * （支付宝里淘宝闪购的搜索框），重启后输入框里已经没有组合文字的标记，拼音还在但成了普通文字。
+     * 不接上的话每敲一个字母拼音就被丢掉；只留着状态不处理，下一键的组合文字又会接在旧拼音后面再插一份。
+     * 这里只记下「标记丢了」，下一次改输入框时由 [dropStalePreedit] 先删掉留在框里的那版拼音。返回是否留着当前状态。
+     * 不在组句、候选条上放着补全（上屏后的联想、电话邮箱、「撤销」）时也留着：上屏这一下同样会触发重启。
+     */
+    fun resume(): Boolean {
+        if (!composing) return completing
+        composingLost = true
+        return true
+    }
+
+    /**
+     * 重启输入后第一次改输入框：光标前停在这段组句交过的哪一版 preedit（打得快时可能是还没轮到的旧版），先删掉它。
+     * 重启那一刻新连接可能还没就绪、读不准，所以等到真正要写的时候再读；读不到或哪一版都对不上就不删。
+     */
+    private fun dropStalePreedit(connection: InputConnection) {
+        if (!composingLost) return
+        composingLost = false
+        val versions = sentPreedits + preedit
+        val before = connection.getTextBeforeCursor(versions.maxOf { it.length }, 0)?.toString() ?: return
+        val stale = versions.filter { before.endsWith(it) }.maxByOrNull { it.length } ?: return
+        connection.deleteSurroundingText(stale.length, 0)
+    }
+
     /** 输入框换了或键盘收起：组句不带走。 */
     fun abandon() {
         preedit = ""
+        sentPreedits.clear()
+        composingLost = false
         pinyinChoices = emptyList()
         expression = false
         candidates = emptyList()
         completing = false
         engine.reset()
-        host.shifted = false
+        host.shift = ShiftState.OFF
         host.showSideItems(pinyinChoices)
         host.showComposition("", emptyList())
         if (page != Page.LETTERS) {
             page = Page.LETTERS
             host.showKeyboard()
         }
+    }
+
+    /** 数字类输入框（电话、数字、日期时间）：直接换到数字键盘，「返回」仍可回字母。 */
+    fun showNumbers() {
+        if (page == Page.NUMBERS) return
+        page = Page.NUMBERS
+        host.showKeyboard()
     }
 
     /** 引擎刚装好：补上输入方案与繁体开关。 */
@@ -405,7 +555,7 @@ class Composer(private val engine: Engine, private val host: Host) {
     /** 引擎的输入方案跟着键盘走；引擎装好、换布局、切中英时调。 */
     fun applyScheme() {
         if (!engine.ready) return
-        apply(engine.setNineKey(nineKey))
+        apply(engine.setNineKey(nineKey || fourteenKey, fourteenKey))
         apply(engine.setZhuyin(zhuyin))
         apply(engine.setShuangpin(if (shuangpin) shuangpinScheme else "", shuangpinRawPreedit))
         apply(engine.setWubi(wubi, wubiMixed))
@@ -415,6 +565,22 @@ class Composer(private val engine: Engine, private val host: Host) {
      * 回车、挪光标时把组句落下：拼音原样落下敲的字母；注音缓冲区里是大千键位的 ASCII，落下没意义，上屏首选（与桌面端回车一致）。
      */
     private fun settle() = if (zhuyin) selectFirst() else apply(engine.commitRaw())
+
+    /** 点 Shift：灭 → 单次；单次时紧接着再点 → 锁定，隔久了再点 → 灭；锁定时点 → 灭。 */
+    private fun toggleShift() {
+        val now = SystemClock.uptimeMillis()
+        host.shift = when (host.shift) {
+            ShiftState.OFF -> ShiftState.ONCE
+            ShiftState.ONCE -> if (now - lastShiftTap < DOUBLE_TAP_MS) ShiftState.LOCKED else ShiftState.OFF
+            ShiftState.LOCKED -> ShiftState.OFF
+        }
+        lastShiftTap = now
+    }
+
+    /** 出过一个字母：单次的 Shift 熄掉，锁定的留着。 */
+    private fun consumeShift() {
+        if (host.shift == ShiftState.ONCE) host.shift = ShiftState.OFF
+    }
 
     /** 空格 / 标点顶首选；没有候选（切不动）就原样上屏。 */
     private fun selectFirst() {
@@ -432,21 +598,33 @@ class Composer(private val engine: Engine, private val host: Host) {
         } else {
             null
         }
-        connection.beginBatchEdit()
-        if (frame.replace > 0) connection.deleteSurroundingText(frame.replace, 0)
-        if (frame.commit.isNotEmpty()) connection.commitText(frame.commit, 1)
-        if (frame.preedit.isNotEmpty()) {
-            connection.setComposingText(frame.preedit, 1)
-        } else if (frame.commit.isEmpty()) {
-            connection.setComposingText("", 1)
-            connection.finishComposingText()
+        val hadComposing = composing
+        if (hadComposing || composingLost || frame.replace > 0 || frame.commit.isNotEmpty() || frame.preedit.isNotEmpty()) {
+            connection.beginBatchEdit()
+            dropStalePreedit(connection)
+            if (frame.replace > 0) connection.deleteSurroundingText(frame.replace, 0)
+            if (frame.commit.isNotEmpty()) connection.commitText(frame.commit, 1)
+            if (frame.preedit.isNotEmpty()) {
+                connection.setComposingText(frame.preedit, 1)
+            } else if (frame.commit.isEmpty() && hadComposing) {
+                connection.setComposingText("", 1)
+                connection.finishComposingText()
+            }
+            connection.endBatchEdit()
         }
-        connection.endBatchEdit()
         preedit = frame.preedit
+        if (preedit.isEmpty()) {
+            sentPreedits.clear()
+        } else {
+            sentPreedits.addLast(preedit)
+            if (sentPreedits.size > SENT_PREEDITS) sentPreedits.removeFirst()
+        }
         pinyinChoices = frame.pinyinChoices
         expression = frame.expression
+        singleChars = frame.singleChars
         candidates = frame.candidates
-        completing = false
+        // 不在组句却带着候选：上屏通讯录名字后接着给的电话、邮箱，光标再动时要问 Core 还留不留
+        completing = frame.preedit.isEmpty() && frame.candidates.isNotEmpty()
         host.showSideItems(pinyinChoices)
         host.showComposition(frame.preedit, frame.candidates)
         if (frame.notice.isNotEmpty()) host.showNotice(frame.notice)
@@ -470,8 +648,84 @@ class Composer(private val engine: Engine, private val host: Host) {
         host.connection?.commitText(text, 1)
     }
 
+    /**
+     * 键盘上的标点、符号上屏。成对符号（#928）由 Core 定：左半边连右半边一起上屏、光标停在中间；
+     * 补过的右半边在光标后面就跳过它，不在（挪过光标）就照常上屏。`pairable` 为假（网址框、直接输入）时照常上屏。
+     */
+    private fun commitSymbol(text: String, pairable: Boolean) {
+        val edit = if (pairable) engine.pairPunctuation(text, english) else null
+        val connection = host.connection
+        if (edit == null || connection == null) {
+            commit(text)
+            return
+        }
+        val parts = edit.split(':', limit = 3)
+        when (parts[0]) {
+            "insert" -> {
+                val pair = parts[2]
+                val back = parts[1].toInt().coerceIn(0, pair.length)
+                val left = pair.dropLast(back)
+                val right = pair.takeLast(back)
+                connection.beginBatchEdit()
+                connection.commitText(left, 1)
+                // 光标位置 0 落在这段的开头，也就是左右两半中间
+                connection.commitText(right, 0)
+                connection.endBatchEdit()
+                // 部分第三方输入框或 WebView 会忽略 newCursorPosition = 0，把光标留在右半边后；核对一下，停错位置就补发左方向键退回
+                if (back > 0 && cursorAfterInsertedPair(connection, pair, left, right)) {
+                    repeat(Character.codePointCount(right, 0, right.length)) {
+                        host.sendKey(KeyEvent.KEYCODE_DPAD_LEFT)
+                    }
+                }
+            }
+            "skip" -> {
+                val closer = parts[1]
+                if (connection.getTextAfterCursor(closer.length, 0)?.toString() == closer) {
+                    // 换掉光标后的那个再上屏同一个字：光标落到它后面，不用算绝对位置
+                    connection.beginBatchEdit()
+                    connection.deleteSurroundingText(0, closer.length)
+                    connection.commitText(closer, 1)
+                    connection.endBatchEdit()
+                } else {
+                    commit(closer)
+                }
+            }
+            else -> commit(text)
+        }
+    }
+
+    /** 核对成对符号上屏后光标是否错停在右半边之后（输入框忽略了 `commitText(..., 0)`）。 */
+    private fun cursorAfterInsertedPair(
+        connection: InputConnection,
+        pair: String,
+        left: String,
+        right: String,
+    ): Boolean {
+        val before = connection.getTextBeforeCursor(pair.length, 0)?.toString() ?: return false
+        if (before != pair) return false
+        if (left != right) return true
+        return connection.getTextAfterCursor(right.length, 0)?.toString() != right
+    }
+
+    /** 没在组句时的退格：刚补完一对、光标前后正是这一对就一起删，否则照常退格。 */
+    private fun deleteBackward() {
+        val pair = engine.pairBackspace()
+        val connection = host.connection
+        if (pair != null && pair.length == 2 && connection != null &&
+            connection.getTextBeforeCursor(1, 0)?.toString() == pair.substring(0, 1) &&
+            connection.getTextAfterCursor(1, 0)?.toString() == pair.substring(1)
+        ) {
+            connection.deleteSurroundingText(1, 1)
+        } else {
+            host.sendKey(KeyEvent.KEYCODE_DEL)
+        }
+    }
+
     private companion object {
         const val SEPARATOR_DIGIT = '1'
+
+        /** 两次点 Shift 间隔在这以内算双击（锁定大写）。 */
+        const val DOUBLE_TAP_MS = 350L
 
         /** 云联想给的光标前后文：Engine 会按观察窗口再裁（前 64、后 32）。 */
         const val SURROUNDING_BEFORE = 64
@@ -480,10 +734,22 @@ class Composer(private val engine: Engine, private val host: Host) {
         /** 组句中取云联想结果的间隔。 */
         const val PREDICTION_POLL_MS = 150L
 
+        /** 重启输入后认输入框停在哪一版 preedit 时往回看几版：快打时在路上的改动不会更多。 */
+        const val SENT_PREEDITS = 8
+
         /** 补全看光标前多少个字：用户名加域名前缀够了。 */
         const val COMPLETION_CONTEXT = 80
 
+        /** 上划清空最多删光标前几个字（UTF-16 单位）：再长的文档一次删不完，再划一次。 */
+        const val MAX_CLEAR = 5000
+
         /** 日语里当长音敲的键。 */
         val LONG_VOWEL = setOf("-", "ー")
+
+        /**
+         * 字母键角标里转全角后还是同一个符号的标点：中文键盘上划、长按出它们时按「中文标点」设置转全角。
+         * `_` `^` 这类转出来是另一个符号（——、……），照键面原样上屏。
+         */
+        private const val FULL_WIDTH_HINTS = "!?:;()~,."
     }
 }

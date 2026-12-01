@@ -1,12 +1,12 @@
 #!/bin/bash
 # 在容器里跑（run.sh 调）：装 /pkgs 下的两个包，确认自启登记、IBus 组件与插件依赖，起 Server 用包里的
-# qingjian-linux-ibus --check 打 nihao（走的是真前端的那套客户端代码，不另抄协议），等本地整句模型加载完，
+# qingjian-linux-ibus --check 打 nihao（走的是真前端的那套客户端代码，不另抄协议），配置里打开本地整句模型、等它加载完，
 # 再卸载看自启登记与组件有没有清掉。$1 = apt / dnf / zypper；任一项不对退出码非 0
 set -e
 fail() { echo "失败：$*"; exit 1; }
 case $1 in
   apt) export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; apt-get install -y -qq systemd >/dev/null 2>&1
-       apt-get install -y -qq /pkgs/qingjian_*.deb /pkgs/qingjian-fcitx5_*.deb >/dev/null 2>&1 || { apt-get install -y /pkgs/*.deb 2>&1 | tail -6; exit 1; }
+       apt-get install -y -qq /pkgs/*.deb >/dev/null 2>&1 || { apt-get install -y /pkgs/*.deb 2>&1 | tail -6; exit 1; }
        echo "装上：$(dpkg-query -W -f='${Package} ${Version}  ' qingjian qingjian-fcitx5)" ;;
   dnf) dnf install -y -q systemd >/dev/null 2>&1; dnf install -y -q /pkgs/*.rpm >/dev/null 2>&1 || { dnf install -y /pkgs/*.rpm 2>&1 | tail -6; exit 1; }
        echo "装上：$(rpm -q qingjian qingjian-fcitx5 | tr '\n' ' ')" ;;
@@ -25,6 +25,9 @@ missing=$(ldd "$so" | grep -c 'not found' || true)
 echo "插件：$so，缺库：$missing"
 [ -n "$so" ] && [ "$missing" = 0 ] || fail "fcitx5 插件不在或缺库"
 export XDG_RUNTIME_DIR=/tmp/run HOME=/root; mkdir -p $XDG_RUNTIME_DIR
+# 本地整句模型缺省关，打开它才验得到随包的含章·通变能加载
+mkdir -p /root/.config/qingjian
+printf '[model]\nenabled = true\nname = "tongbian"\n' > /root/.config/qingjian/config.toml
 qingjian-linux-server >/tmp/server.out 2>&1 &
 for _ in $(seq 1 60); do [ -S $XDG_RUNTIME_DIR/qingjian.sock ] && break; sleep 0.5; done
 # --check 的日志与结果都在 stdout：只留「打了…」起的那几行，候选压成一行

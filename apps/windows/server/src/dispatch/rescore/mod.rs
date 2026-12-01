@@ -1,6 +1,6 @@
 //! 本地整句模型（与 macOS 壳的 `host/model.rs` 对齐）：后台加载、停键后请求重排、结果到了重画当前页。
 //!
-//! 按键回调里永远只跑词级模型；模型的意见在停键 80 毫秒后请求、几十毫秒后到，只换候选窗口里的整句候选，
+//! 按键回调里永远只跑词级模型；模型的意见在停键 30 毫秒后请求、几十毫秒后到，只换候选窗口里的整句候选，
 //! 用户翻过页或动过高亮就不打扰。前文优先用应用里光标前的文字（DLL 起组句时随 `ClientMessage::Surrounding` 送来），没有退回本会话历史。
 //! 节拍由工人循环驱动：[`Router::next_tick`] 说下次多久来一次 [`Router::tick`]；DLL 组句期间每 80 ms 的 `Poll` 也顺带 tick。
 //! 找模型在 [`models`]，加载在 [`loader`]，进行态在 [`state`]。
@@ -33,10 +33,9 @@ impl Router {
         }
     }
 
-    /// 热加载：开关或选的模型变了才重载 / 卸载，档位每次都套。
+    /// 热加载：开关、选的模型或知意的版本变了才重载 / 卸载，档位每次都套。
     pub(super) fn apply_model_config(&mut self, config: &LocalModelConfig) {
-        let changed =
-            (config.enabled, config.name) != (self.applied_model.enabled, self.applied_model.name);
+        let changed = !config.loads_same_model(&self.applied_model);
         self.applied_model = config.clone();
         self.apply_choice_tier();
         if !changed {
@@ -61,7 +60,7 @@ impl Router {
         {
             return;
         }
-        let Some(files) = self.model_dirs.resolve(self.applied_model.name) else {
+        let Some(files) = self.model_dirs.resolve(&self.applied_model) else {
             tracing::info!("没有本地模型文件，不重排");
             return;
         };
@@ -104,6 +103,11 @@ impl Router {
             }
             Loaded::Gone => self.model_loader = None,
         }
+    }
+
+    /// 后台模型交了结果就调 `wake`（往工人循环投一条 [`crate::ipc::Work::Wake`]），收结果不必等轮询那一拍。
+    pub fn set_rescoring_wake(&self, wake: qingjian_core::Wake) {
+        self.engine.set_rescoring_wake(Some(wake));
     }
 
     /// 组句结束：什么都不等了；应用前文也作废（下一段组句 DLL 会再送）。
@@ -221,7 +225,12 @@ impl Router {
         **spelling = query;
         let frame = self.self_drawn_frame();
         self.reconcile_candidates(&frame);
-        // 前文在结果回来之前换过（Surrounding 晚到）：这次查询又记下了一批要打分的，再来一轮
-        self.schedule_rescoring();
+        // 这次查询又记下了一批要算的（字分布回来后整句变了，新的一页还要选词打分；或者前文在结果回来之前换过）：
+        // 用户还停着，不再等防抖，直接再来一轮
+        if self.engine.rescoring_pending() && self.engine.request_rescoring() {
+            self.rescore.start_polling();
+        } else {
+            self.rescore.stop();
+        }
     }
 }

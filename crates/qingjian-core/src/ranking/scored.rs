@@ -28,16 +28,20 @@ pub struct Scored<'a> {
 
     /// 注音敲了声调时的声调代价（[`crate::zhuyin::tone::cost`]，越小越对得上）；全拼 / 双拼 / 形码恒为 0。
     pub tone_cost: u8,
+
+    /// 靠把完整音节拆开才读得出（`shishan` 按 `shi s h an` 读出的 事实、按 `shi sha n` 读出的 是啥呢）：同一段输入有一种全是完整音节的切法时才算。
+    /// 有词的读音正好是敲的音节时，这类读法排到首音节的头一页单字之后（[`super::arrange`]），免得几百条把单字挤到翻不到的地方。
+    pub split: bool,
 }
 
 /// 预选键：结构项之后按用户选择次数与词库词频，命中太多时先用它砍到够排的量（不必算上下文得分）。
 /// 打包成一个整数、越大越靠前：单字母简拼一键命中几万条，逐条比元组太慢。
-/// 位从高到低：精确(1) 覆盖字母数(8) 简拼数的补(8) 末音节完整(1) 声调代价的补(8) 选择次数(32) 打折后词频(32) 原样命中(1) 字数的补(8)；
+/// 位从高到低：不是拆开的读法(1) 精确(1) 覆盖字母数(8) 简拼数的补(8) 末音节完整(1) 声调代价的补(8) 选择次数(32) 打折后词频(32) 原样命中(1) 字数的补(8)；
 /// 与 [`SortKey`] 的前几项同序，只是不拿文本做最后的平手项（预选边界上的平手谁留下无所谓）。
 pub type PreselectKey = u128;
 
-/// 竞争圈的分组：排序键里排在选择次数前面的那几项，见 [`Scored::group`]。
-pub type Group = (bool, usize, usize, bool, u8);
+/// 竞争圈的分组：排序键里排在选择次数前面的那几项与是否拆读，见 [`Scored::group`]。
+pub type Group = (bool, usize, usize, bool, u8, bool);
 
 /// 排序键，越小越靠前。元组的顺序即排序规则，见模块文档；第五项是注音的声调代价，第六项是同输入串下选择次数的竞争键
 /// （[`contention_key`](super::contention_key)），第七项是上下文得分（毫分，整数才能比较）。文本借自词库，键可以脱离 `Scored` 存放。
@@ -51,6 +55,7 @@ pub type SortKey<'a> = (
     Reverse<i64>,
     bool,
     usize,
+    bool,
     &'a str,
 );
 
@@ -66,7 +71,7 @@ impl<'a> Scored<'a> {
         self.penalty > 0.0
     }
 
-    /// 排序键里排在选择次数前面的几项（第一档、覆盖、简拼数、末音节完整、声调代价）：这几项相同的候选才在选择次数上互相竞争。
+    /// 排序键里排在选择次数前面的几项（第一档、覆盖、简拼数、末音节完整、声调代价与是否拆读）：这几项相同的候选才在选择次数上互相竞争。
     pub(super) fn group(&self) -> Group {
         (
             self.first_tier(),
@@ -74,6 +79,7 @@ impl<'a> Scored<'a> {
             self.abbreviated,
             self.full_last,
             self.tone_cost,
+            self.split,
         )
     }
 
@@ -86,7 +92,8 @@ impl<'a> Scored<'a> {
         let chars = u128::from(u8::try_from(self.hit.text.chars().count()).unwrap_or(u8::MAX));
         let coverage = u128::from(u8::try_from(self.coverage).unwrap_or(u8::MAX));
         let abbreviated = u128::from(u8::try_from(self.abbreviated).unwrap_or(u8::MAX));
-        (u128::from(self.first_tier()) << 98)
+        (u128::from(!self.split) << 99)
+            | (u128::from(self.first_tier()) << 98)
             | (coverage << 90)
             | ((0xFF - abbreviated) << 82)
             | (u128::from(self.full_last) << 81)
@@ -110,6 +117,8 @@ impl<'a> Scored<'a> {
             Reverse((score * 1000.0).round() as i64),
             self.altered(),
             self.hit.text.chars().count(),
+            // 同一个词两种读法都命中时，去重留下不拆开的那条
+            self.split,
             self.hit.text,
         )
     }

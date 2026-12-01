@@ -2,19 +2,27 @@
 
 use bamboo_slip::taffy::LengthPercentage;
 use bamboo_slip::taffy::{Dimension, FlexDirection, FlexWrap, NodeId, Rect, Size, Style};
-use bamboo_slip::{Checkbox, RenderError, SettingRow, Switch, Ui, Visual, group, section_title};
+use bamboo_slip::{
+    Branch, Checkbox, RenderError, SettingRow, TextField, Ui, Visual, group, section_title,
+};
 use qingjian_core::FuzzyRules;
 use qingjian_platform::{KeyHintMode, Scheme, code_schemes, code_tables};
 
 use super::shortcuts;
+use crate::i18n::{tr, tr_args};
 use crate::library::Kind;
-use crate::message::{Message, Popup};
+use crate::message::{FieldId, Message, Popup};
 use crate::shortcut::Shortcut;
 use crate::support::Feature;
 use crate::view::Page;
-use crate::view::parts::controls::{percent_slider, select, toggle_info, toggle_with};
-use crate::view::parts::lists::{entry_row, import_row};
-use crate::view::parts::menus::{CODE_OFF, code_options, scheme_options};
+use crate::view::parts::actions::with_notice;
+use crate::view::parts::branch::{branch, nested};
+use crate::view::parts::controls::{percent_slider, select, switch, toggle_info, toggle_with};
+use crate::view::parts::lists::{entry_row, import_row, with_actions};
+use crate::view::parts::menus::{code_options, scheme_options};
+
+/// 自定义模糊音输入框的宽：放得下三四条规则。
+const FUZZY_CUSTOM_WIDTH: f32 = 220.0;
 
 pub fn input(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderError> {
     let theme = &page.theme;
@@ -26,96 +34,110 @@ pub fn input(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderErr
     let options = scheme_options(page);
     let current = match general.custom_shuangpin() {
         // 配置里写的方案找不到（目录删了）时照写 id，引擎这时按全拼
-        Some(id) => options
-            .iter()
-            .find(|(_, key)| *key == id)
-            .map_or_else(|| format!("{id}（找不到）"), |(label, _)| label.clone()),
+        Some(id) => options.iter().find(|(_, key)| *key == id).map_or_else(
+            || tr_args("input.missing", &[("id", &id)]),
+            |(label, _)| label.clone(),
+        ),
         None => scheme.label().to_owned(),
     };
     let names: Vec<&str> = options.iter().map(|(label, _)| label.as_str()).collect();
     let control = select(ui, page, Popup::Scheme, (&current, &names), 160.0, false)?;
-    let mut rows = vec![
-        SettingRow::new("拼音")
-            .info(if Feature::Schemes.here() {
-                "双拼下表达式和问字用 Shift + V、Shift + U"
-            } else {
-                "双拼与注音下 v、u、i 是按键，表达式和问字改用 Shift + V、Shift + U 进"
-            })
-            .control(control)
-            .build(ui, theme)?,
-    ];
-    if scheme.is_shuangpin() {
-        rows.push(toggle_info(
-            ui,
-            page,
-            "输入框显示按键",
-            Some("输入框里显示敲的字母，候选窗口里照旧是全拼"),
-            ("general", "shuangpin_raw_preedit"),
-            general.shuangpin_raw_preedit,
-            false,
-        )?);
-    }
-    rows.push(toggle_info(
+    let pinyin = SettingRow::new(tr("input.pinyin"))
+        .info(if Feature::Schemes.here() {
+            tr("input.pinyin_info")
+        } else {
+            tr("input.pinyin_info_keys")
+        })
+        .control(control)
+        .build(ui, theme)?;
+    let mut rows = vec![if scheme.is_shuangpin() {
+        branch(ui, page, "shuangpin", pinyin, |ui| shuangpin(ui, page))?
+    } else {
+        Branch::leaf(pinyin)
+    }];
+    // 零声母简写只走全拼切分（纯双拼、注音或关闭拼音时不生效）
+    let full_pinyin =
+        scheme == Scheme::Pinyin || (scheme.is_shuangpin() && general.shuangpin_full_pinyin);
+    rows.push(Branch::leaf(toggle_info(
         ui,
         page,
-        "分次选词先不上屏",
-        Some("分几次选的词整段选完再上屏，退格可重选"),
+        tr("input.zero_initial_abbreviation"),
+        Some(tr("input.zero_initial_abbreviation_info")),
+        ("general", "zero_initial_abbreviation"),
+        general.zero_initial_abbreviation,
+        !full_pinyin,
+    )?));
+    rows.push(Branch::leaf(toggle_info(
+        ui,
+        page,
+        tr("input.hold_selections"),
+        Some(tr("input.hold_selections_info")),
         ("general", "hold_selections"),
         general.hold_selections,
         false,
-    )?);
+    )?));
     if Feature::Schemes.here() {
-        let schemes = &page.settings.library.code_schemes;
-        let code = general.code();
-        // 配置里写的方案找不到（目录删了）时照写 id，让人知道选的是什么
-        let current = match &code {
-            None => CODE_OFF.to_owned(),
-            Some(id) => schemes
-                .iter()
-                .find(|entry| entry.id == *id)
-                .map_or_else(|| format!("{id}（找不到）"), |entry| entry.label.clone()),
-        };
-        let options = code_options(page);
-        let names: Vec<&str> = options.iter().map(|(label, _)| label.as_str()).collect();
-        let control = select(ui, page, Popup::Code, (&current, &names), 160.0, false)?;
-        rows.push(
-            SettingRow::new("形码")
-                .info("和拼音同时开就是混输")
-                .control(control)
-                .build(ui, theme)?,
-        );
-        // 两条规则只在单用形码时生效，混输下满码后的字母可能在接着打拼音
-        let entry = code.filter(|_| scheme == Scheme::Off).and_then(|id| {
-            let rules = config.code_rules(&id);
-            schemes
-                .iter()
-                .find(|entry| entry.id == id)
-                .map(|entry| entry.clone().with_rules(rules))
-        });
-        if let Some(entry) = entry {
-            rows.push(code_rule(
-                ui,
-                page,
-                "满码唯一自动上屏",
-                "auto_commit",
-                entry.auto_commit,
-            )?);
-            rows.push(code_rule(ui, page, "顶字", "top", entry.top)?);
-        }
+        rows.push(code(ui, page)?);
     }
     // 字根图只有 86 五笔有
     let roots = general.code().as_deref() == Some(code_schemes::WUBI86);
     if (scheme.is_shuangpin() || roots) && Feature::KeyHint.here() {
-        rows.extend(key_hint(ui, page)?);
+        rows.push(key_hint(ui, page)?);
     }
-    out.push(section_title(ui, theme, "方案")?);
-    out.push(group(ui, theme, &rows)?);
+    out.push(section_title(ui, theme, tr("input.section_scheme"))?);
+    out.push(nested(ui, page, rows)?);
+    if Feature::AutoPhrase.here() {
+        let auto_phrase = &config.auto_phrase;
+        let enabled = toggle_info(
+            ui,
+            page,
+            tr("input.auto_phrase"),
+            Some(tr("input.auto_phrase_info")),
+            ("auto_phrase", "enabled"),
+            auto_phrase.enabled,
+            false,
+        )?;
+        let labels: Vec<String> = (2..=10)
+            .map(|n| tr_args("input.phrase_chars", &[("n", &n)]))
+            .collect();
+        let names: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let current = &labels[auto_phrase.max_chars.clamp(2, 10) - 2];
+        let control = select(
+            ui,
+            page,
+            Popup::AutoPhraseLength,
+            (current, &names),
+            120.0,
+            !auto_phrase.enabled,
+        )?;
+        let length = SettingRow::new(tr("input.auto_phrase_length"))
+            .info(tr("input.auto_phrase_length_info"))
+            .control(control);
+        let rows = vec![branch(ui, page, "auto-phrase", enabled, |ui| {
+            Ok(vec![length.build(ui, theme)?])
+        })?];
+        out.push(section_title(ui, theme, tr("input.section_auto_phrase"))?);
+        out.push(nested(ui, page, rows)?);
+    }
 
     // 拼音关着时模糊音没有意义
     let pinyin_off = scheme == Scheme::Off;
     let fuzzy = fuzzy(ui, page, pinyin_off)?;
-    out.push(section_title(ui, theme, "模糊音")?);
-    out.push(group(ui, theme, &[fuzzy])?);
+    let custom = fuzzy_custom(ui, page)?;
+    out.push(section_title(ui, theme, tr("input.section_fuzzy"))?);
+    out.push(group(ui, theme, &[fuzzy, custom])?);
+
+    let correction = toggle_info(
+        ui,
+        page,
+        tr("input.spelling_correction"),
+        Some(tr("input.spelling_correction_info")),
+        ("general", "spelling_correction"),
+        general.spelling_correction,
+        pinyin_off,
+    )?;
+    out.push(section_title(ui, theme, tr("input.section_correction"))?);
+    out.push(group(ui, theme, &[correction])?);
 
     if Feature::AuxCode.here() {
         out.extend(aux_code(ui, page)?);
@@ -123,8 +145,92 @@ pub fn input(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderErr
     Ok(out)
 }
 
+/// 双拼的三个细项：输入框、候选窗显示按键，同时用全拼。
+fn shuangpin(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderError> {
+    let general = &page.settings.config.general;
+    let mut rows = vec![toggle_info(
+        ui,
+        page,
+        tr("input.raw_preedit"),
+        Some(tr("input.raw_preedit_info")),
+        ("general", "shuangpin_raw_preedit"),
+        general.shuangpin_raw_preedit,
+        false,
+    )?];
+    if Feature::ShuangpinRawWindow.here() {
+        rows.push(toggle_info(
+            ui,
+            page,
+            tr("input.raw_window"),
+            Some(tr("input.raw_window_info")),
+            ("general", "shuangpin_raw_window"),
+            general.shuangpin_raw_window,
+            false,
+        )?);
+    }
+    rows.push(toggle_info(
+        ui,
+        page,
+        tr("input.full_pinyin"),
+        Some(tr("input.full_pinyin_info")),
+        ("general", "shuangpin_full_pinyin"),
+        general.shuangpin_full_pinyin,
+        false,
+    )?);
+    Ok(rows)
+}
+
+/// 形码方案，单用形码时下面带满码上屏与顶字两条规则（混输下满码后的字母可能在接着打拼音）。
+fn code(ui: &mut Ui<Message>, page: &Page) -> Result<Branch, RenderError> {
+    let config = &page.settings.config;
+    let general = &config.general;
+    let schemes = &page.settings.library.code_schemes;
+    let code = general.code();
+    // 配置里写的方案找不到（目录删了）时照写 id，让人知道选的是什么
+    let current = match &code {
+        None => tr("common.off").to_owned(),
+        Some(id) => schemes.iter().find(|entry| entry.id == *id).map_or_else(
+            || tr_args("input.missing", &[("id", &id)]),
+            |entry| entry.label.clone(),
+        ),
+    };
+    let options = code_options(page);
+    let names: Vec<&str> = options.iter().map(|(label, _)| label.as_str()).collect();
+    let control = select(ui, page, Popup::Code, (&current, &names), 160.0, false)?;
+    let head = SettingRow::new(tr("input.code"))
+        .info(tr("input.code_info"))
+        .control(control)
+        .build(ui, &page.theme)?;
+    let entry = code.and_then(|id| {
+        let rules = config.code_rules(&id);
+        schemes
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.clone().with_rules(rules))
+    });
+    let Some(entry) = entry else {
+        return Ok(Branch::leaf(head));
+    };
+    let (auto_key, top_key, auto_on, top_on) = if general.scheme() == Scheme::Off {
+        ("auto_commit", "top", entry.auto_commit, entry.top)
+    } else {
+        (
+            "mixed_auto_commit",
+            "mixed_top",
+            entry.mixed_auto_commit,
+            entry.mixed_top,
+        )
+    };
+    branch(ui, page, "code", head, |ui| {
+        Ok(vec![
+            code_rule(ui, page, auto_key, auto_on)?,
+            code_rule(ui, page, top_key, top_on)?,
+        ])
+    })
+}
+
 /// 键位提示（双拼键位、五笔字根图）：什么时候弹出、键盘大小、窗口透明度（关着时后两项不能调）。
-fn key_hint(ui: &mut Ui<Message>, page: &Page) -> Result<[NodeId; 3], RenderError> {
+fn key_hint(ui: &mut Ui<Message>, page: &Page) -> Result<Branch, RenderError> {
     let theme = &page.theme;
     let general = &page.settings.config.general;
     let names: Vec<&str> = KeyHintMode::ALL.iter().map(|mode| mode.label()).collect();
@@ -136,28 +242,33 @@ fn key_hint(ui: &mut Ui<Message>, page: &Page) -> Result<[NodeId; 3], RenderErro
         120.0,
         false,
     )?;
-    let mode = SettingRow::new("键位提示")
-        .info("候选窗口旁显示键位")
+    let mode = SettingRow::new(tr("input.key_hint"))
+        .info(tr("input.key_hint_info"))
         .control(control)
         .build(ui, theme)?;
     let off = general.key_hint == KeyHintMode::Off;
-    let size = percent_slider(
-        ui,
-        page,
-        ("键位提示大小", ("general", "key_hint_size")),
-        general.key_hint_size(),
-        (60.0, 150.0),
-        off,
-    )?;
-    let opacity = percent_slider(
-        ui,
-        page,
-        ("键位提示透明度", ("general", "key_hint_opacity")),
-        general.key_hint_opacity(),
-        (30.0, 100.0),
-        off,
-    )?;
-    Ok([mode, size, opacity])
+    branch(ui, page, "key-hint", mode, |ui| {
+        let size = percent_slider(
+            ui,
+            page,
+            (tr("input.key_hint_size"), ("general", "key_hint_size")),
+            general.key_hint_size(),
+            (60.0, 150.0),
+            off,
+        )?;
+        let opacity = percent_slider(
+            ui,
+            page,
+            (
+                tr("input.key_hint_opacity"),
+                ("general", "key_hint_opacity"),
+            ),
+            general.key_hint_opacity(),
+            (30.0, 100.0),
+            off,
+        )?;
+        Ok(vec![size, opacity])
+    })
 }
 
 /// 辅码：开关、显示、触发键，再一组码表（随包的、导入的、导入按钮）。
@@ -167,43 +278,54 @@ fn aux_code(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderErro
     let general = &config.general;
     let mut out = Vec::new();
     let aux = &config.aux_code;
-    let rows = vec![
-        toggle_info(
-            ui,
-            page,
-            "启用",
-            Some("拼音后敲分号，再敲码筛选候选"),
-            ("aux_code", "enabled"),
-            aux.enabled,
-            false,
-        )?,
-        toggle_with(
-            ui,
-            page,
-            "候选上显示码",
-            ("general", "aux_code_show"),
-            general.aux_code_show,
-            !aux.enabled,
-        )?,
-        toggle_with(
-            ui,
-            page,
-            "码删空后留在辅码",
-            ("general", "aux_code_keep_empty"),
-            general.aux_code_keep_empty,
-            !aux.enabled,
-        )?,
-        aux_scheme(ui, page)?,
-        shortcuts::recorder(
-            ui,
-            page,
-            Shortcut::AuxCodeKey,
-            "拼音打完敲它进辅码；微软、搜狗双拼里分号先当韵母",
-            !aux.enabled,
-        )?,
-    ];
-    out.push(section_title(ui, theme, "辅码")?);
-    out.push(group(ui, theme, &rows)?);
+    let enabled = toggle_info(
+        ui,
+        page,
+        tr("input.aux_enabled"),
+        Some(tr("input.aux_enabled_info")),
+        ("aux_code", "enabled"),
+        aux.enabled,
+        false,
+    )?;
+    let rows = vec![branch(ui, page, "aux", enabled, |ui| {
+        Ok(vec![
+            toggle_with(
+                ui,
+                page,
+                tr("input.aux_show"),
+                ("general", "aux_code_show"),
+                general.aux_code_show,
+                !aux.enabled,
+            )?,
+            toggle_info(
+                ui,
+                page,
+                tr("input.aux_weighting"),
+                Some(tr("input.aux_weighting_info")),
+                ("general", "aux_code_weighting"),
+                general.aux_code_weighting,
+                !aux.enabled,
+            )?,
+            toggle_with(
+                ui,
+                page,
+                tr("input.aux_keep_empty"),
+                ("general", "aux_code_keep_empty"),
+                general.aux_code_keep_empty,
+                !aux.enabled,
+            )?,
+            aux_scheme(ui, page)?,
+            shortcuts::recorder(
+                ui,
+                page,
+                Shortcut::AuxCodeKey,
+                Some(tr("input.aux_key_info")),
+                !aux.enabled,
+            )?,
+        ])
+    })?];
+    out.push(section_title(ui, theme, tr("input.section_aux"))?);
+    out.push(nested(ui, page, rows)?);
 
     let library = &page.settings.library;
     let mut rows = Vec::new();
@@ -214,9 +336,8 @@ fn aux_code(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderErro
         .chain(library.codes.iter().map(|entry| (entry, true)))
         .chain(library.aux_schemes.iter().map(|entry| (entry, false)))
     {
-        let info = (!removable && entry.stem == code_tables::STROKE).then_some(
-            "横 h、竖 s、撇 p、点与捺 n、折 z；单字取前四笔加最后一笔，词取每个字的第一笔",
-        );
+        let info =
+            (!removable && entry.stem == code_tables::STROKE).then_some(tr("input.stroke_info"));
         rows.push(entry_row(
             ui,
             page,
@@ -227,14 +348,15 @@ fn aux_code(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderErro
             info,
         )?);
     }
-    rows.push(import_row(
+    let import = import_row(
         ui,
         page,
         Kind::CodeTable,
-        "导入码表",
-        "接受 Rime 的 .dict.yaml（词、码两列）与 .qj；码表要自己取得，青简不随包分发第三方形码表",
-    )?);
-    out.push(section_title(ui, theme, "码表")?);
+        tr("input.import_code_table"),
+        tr("input.import_code_table_info"),
+    )?;
+    let rows = with_actions(rows, vec![import]);
+    out.push(section_title(ui, theme, tr("input.section_code_tables"))?);
     out.push(group(ui, theme, &rows)?);
     Ok(out)
 }
@@ -247,7 +369,10 @@ fn aux_scheme(ui: &mut Ui<Message>, page: &Page) -> Result<NodeId, RenderError> 
     let current = aux
         .pick(options.iter().map(|entry| entry.stem.as_str()))
         .and_then(|id| options.iter().find(|entry| entry.stem == id))
-        .map_or_else(|| "没有码表".to_owned(), |entry| entry.name.clone());
+        .map_or_else(
+            || tr("input.no_code_table").to_owned(),
+            |entry| entry.name.clone(),
+        );
     let control = select(
         ui,
         page,
@@ -256,35 +381,46 @@ fn aux_scheme(ui: &mut Ui<Message>, page: &Page) -> Result<NodeId, RenderError> 
         160.0,
         !aux.enabled || options.is_empty(),
     )?;
-    SettingRow::new("辅码方案")
-        .info("选一套辅码")
+    SettingRow::new(tr("input.aux_scheme"))
         .control(control)
         .build(ui, &page.theme)
 }
 
-/// 九个勾选排成三列。
+/// 内置规则与自定义规则的勾选排成三列；自定义的勾掉是记进 `custom_off`，规则本身还在。
 fn fuzzy(ui: &mut Ui<Message>, page: &Page, disabled: bool) -> Result<NodeId, RenderError> {
     let rules = &page.settings.config.fuzzy;
-    let on = [
-        rules.z_zh,
-        rules.c_ch,
-        rules.s_sh,
-        rules.n_l,
-        rules.f_h,
-        rules.l_r,
-        rules.an_ang,
-        rules.en_eng,
-        rules.in_ing,
-    ];
+    let mut boxes = Vec::new();
+    for key in FuzzyRules::NAMES {
+        let on = rules.is_on(key);
+        let checkbox = Checkbox::new(on, &FuzzyRules::label(key))
+            .disabled(disabled)
+            .build(
+                ui,
+                &page.theme,
+                ("fuzzy", key),
+                Message::set("fuzzy", key, !on),
+            )?;
+        boxes.push(checkbox);
+    }
+    for rule in &rules.custom {
+        let on = !rules.custom_off.contains(rule);
+        let off: Vec<&String> = if on {
+            rules.custom_off.iter().chain([rule]).collect()
+        } else {
+            rules.custom_off.iter().filter(|r| *r != rule).collect()
+        };
+        let checkbox = Checkbox::new(on, &FuzzyRules::label(rule))
+            .disabled(disabled)
+            .build(
+                ui,
+                &page.theme,
+                ("fuzzy-custom", rule.as_str()),
+                Message::set("fuzzy", "custom_off", toml_edit::Array::from_iter(off)),
+            )?;
+        boxes.push(checkbox);
+    }
     let mut cells = Vec::new();
-    for (key, on) in FuzzyRules::NAMES.into_iter().zip(on) {
-        let label = FuzzyRules::label(key);
-        let checkbox = Checkbox::new(on, &label).disabled(disabled).build(
-            ui,
-            &page.theme,
-            ("fuzzy", key),
-            Message::set("fuzzy", key, !on),
-        )?;
+    for checkbox in boxes {
         cells.push(ui.scene().node(
             Style {
                 size: Size {
@@ -318,21 +454,52 @@ fn fuzzy(ui: &mut Ui<Message>, page: &Page, disabled: bool) -> Result<NodeId, Re
     )
 }
 
+/// 自定义模糊音：几条 `音=音` 空格隔开，回车或失焦存；认不出的在下面提示。
+fn fuzzy_custom(ui: &mut Ui<Message>, page: &Page) -> Result<NodeId, RenderError> {
+    let id = FieldId::FuzzyCustom;
+    let row = SettingRow::new(tr("input.fuzzy_custom")).info(tr("input.fuzzy_custom_info"));
+    let Some(edit) = page.settings.fields.get(&id) else {
+        return row.build(ui, &page.theme);
+    };
+    let input = TextField::new(edit)
+        .placeholder("ian=iang fa=hua")
+        .width(FUZZY_CUSTOM_WIDTH)
+        .build(
+            ui,
+            &page.theme,
+            ("field", id),
+            move |edit| Message::Edit(id, edit),
+            Some(Message::Commit(id)),
+            Some(Message::Cancel(id)),
+        )?;
+    with_notice(ui, page, row.control(input), "fuzzy-custom")
+}
+
 /// 当前形码方案的一条按键规则开关，写进 `[code.<id>]`。
 fn code_rule(
     ui: &mut Ui<Message>,
     page: &Page,
-    title: &str,
     key: &'static str,
     on: bool,
 ) -> Result<NodeId, RenderError> {
-    let switch = Switch::new(on).build(
+    let switch = switch(page, on).build(
         ui,
         &page.theme,
         ("code", key),
         Message::SetCodeRule(key, !on),
     )?;
-    SettingRow::new(title)
-        .control(switch)
-        .build(ui, &page.theme)
+    let (title, info) = match key {
+        "mixed_auto_commit" => (
+            "input.mixed_auto_commit",
+            Some("input.mixed_auto_commit_info"),
+        ),
+        "mixed_top" => ("input.mixed_top", Some("input.mixed_top_info")),
+        "auto_commit" => ("input.auto_commit", None),
+        _ => ("input.top", None),
+    };
+    let mut row = SettingRow::new(tr(title)).control(switch);
+    if let Some(info) = info {
+        row = row.info(tr(info));
+    }
+    row.build(ui, &page.theme)
 }

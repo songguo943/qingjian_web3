@@ -8,17 +8,23 @@ sealed class Key(val label: String, val weight: Float = 1f) {
     /** 长按不滑直接抬手选哪一项。 */
     open val initialChoice: Int get() = 0
 
+    /** 在键上往上一划上屏的字：同长按不滑直接抬手那一项（字母键是角标，九宫格是数字）；null 是不能上滑。 */
+    val flick: String? get() = choices.getOrNull(initialChoice)
+
     /**
      * 全键盘的字母键；[hint] 是键面角上的符号（首排数字、二三排常用符号）。
      * 双拼键盘另印这个键的翘舌声母 [initial] 与韵母 [finals]。
+     * [flickShift] 的键往上一划是 Shift（微软双拼占了 Shift 位置的 `;`）。
      */
     class Letter(
         val char: Char,
         val hint: String = "",
         val initial: String = "",
         val finals: String = "",
-    ) : Key(char.toString()) {
-        /** 长按气泡：大写、角标符号、小写，气泡对着键居中，不滑抬手出符号（与键面角标一致）。 */
+        weight: Float = 1f,
+        val flickShift: Boolean = false,
+    ) : Key(char.toString(), weight) {
+        /** 长按气泡：大写、角标符号、小写，气泡对着键居中，不滑抬手出符号（与键面角标一致；「长按出大写」开着时出大写）。 */
         override val choices: List<String>
             get() = if (hint.isEmpty()) emptyList() else listOf(char.uppercase(), hint, char.toString())
 
@@ -38,6 +44,21 @@ sealed class Key(val label: String, val weight: Float = 1f) {
         /** 长按数字键最常见的就是要这个数字。 */
         override val initialChoice: Int get() = choices.indexOf(digit.toString()).coerceAtLeast(0)
     }
+
+    /**
+     * 十四键的并键：键面画 [letters]（一个或两个字母），进引擎的是这个键的码 [code]（Core 的 `Keypad::Fourteen`），
+     * 角上印 [hint]。长按气泡：小写字母、角标、大写字母，不滑抬手出角标；组句中选小写 = 这一位就是这个字母。
+     */
+    class Pair(val code: Char, val letters: String, val hint: String, weight: Float) :
+        Key(letters.uppercase().toList().joinToString(" "), weight) {
+        override val choices: List<String>
+            get() = letters.map(Char::toString) + hint + letters.uppercase().map(Char::toString)
+
+        override val initialChoice: Int get() = letters.length
+    }
+
+    /** 十四键的「分词」：组句中接一个 `'`，同九宫格的 `1` 键。 */
+    data object Separator : Key("分词", 1.5f)
 
     /** 注音大千键：键面画注音符号 [label]，进引擎的是它在大千键位上的 ASCII [code]（Core 的 `zhuyin::map_key`）。 */
     class Zhuyin(val code: Char, symbol: String, weight: Float) : Key(symbol, weight)
@@ -78,7 +99,7 @@ sealed class Key(val label: String, val weight: Float = 1f) {
     /** 功能键用深一档的底色。 */
     val functional: Boolean
         get() = this is Shift || this is Backspace || this is Symbols || this is SymbolPage ||
-            this is NumberPage || this is Letters || this is Language || this is Clear ||
+            this is NumberPage || this is Letters || this is Language || this is Clear || this is Separator ||
             (this is Digit && digit == '1')
 
     /** 按下时弹气泡的键。 */

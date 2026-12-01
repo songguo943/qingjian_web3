@@ -6,20 +6,27 @@ mod cloud;
 mod input;
 
 use bamboo_slip::taffy::{
-    AlignItems, Dimension, FlexDirection, JustifyContent, LengthPercentage, NodeId, Rect, Size,
-    Style,
+    AlignItems, Dimension, FlexDirection, FlexWrap, JustifyContent, LengthPercentage,
+    LengthPercentageAuto, NodeId, Rect, Size, Style,
 };
-use bamboo_slip::{BoxPaint, Fill, RenderError, Segmented, SettingRow, Ui, Visual, paragraph};
+use bamboo_slip::{BoxPaint, Fill, Look, RenderError, SettingRow, Ui, Visual, group, paragraph};
 use qingjian_core::VocabularySummary;
 use qingjian_predict::ApiUsageStats;
 
+use crate::i18n::{tr, tr_args};
 use crate::message::Message;
 use crate::stats::group_digits;
 use crate::support::Feature;
 use crate::view::Page;
+use crate::view::parts::views::view_switch;
 
-/// 等级表的四列。
-const LEVEL_COLUMNS: [&str; 4] = ["词表", "见过", "看熟", "上屏过"];
+/// 等级表的四列（文案键）。
+const LEVEL_COLUMNS: [&str; 4] = [
+    "stats.column_list",
+    "stats.column_seen",
+    "stats.column_familiar",
+    "stats.column_committed",
+];
 
 pub fn stats(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderError> {
     let Some(stats) = &page.settings.stats else {
@@ -28,19 +35,16 @@ pub fn stats(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderErr
     let mut out = Vec::new();
     let cloud = Feature::ApiUsage.here() && page.settings.stats_cloud;
     if Feature::ApiUsage.here() {
-        let tabs = Segmented::new(&["输入", "云服务"], usize::from(cloud)).build(
+        out.push(view_switch(
             ui,
-            &page.theme,
+            page,
             "stats-tab",
+            (
+                &[tr("stats.tab_input"), tr("stats.tab_cloud")],
+                usize::from(cloud),
+            ),
+            None,
             |index| Message::StatsCloud(index == 1),
-        )?;
-        out.push(ui.scene().node(
-            Style {
-                flex_direction: FlexDirection::Row,
-                ..Style::default()
-            },
-            Visual::Group,
-            &[tabs],
         )?);
     }
     if cloud {
@@ -56,17 +60,93 @@ pub fn stats(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderErr
     Ok(out)
 }
 
-/// 四张数字卡排成一行。
+/// 四张数字卡排成一行；macOS 是一个分组框分四栏、细竖线隔开（「屏幕使用时间」那样）。
 fn cards(ui: &mut Ui<Message>, page: &Page, cards: &[NodeId]) -> Result<NodeId, RenderError> {
+    if page.theme.look == Look::Mac {
+        return columns(ui, page, cards);
+    }
+    // 两张一组再换行：放得下一排四张，放不下（越南语、德语的数长）变成两排两张，不出现三张加一张
+    let mut pairs = Vec::new();
+    for pair in cards.chunks(2) {
+        pairs.push(ui.scene().node(
+            Style {
+                flex_direction: FlexDirection::Row,
+                flex_grow: 1.0,
+                flex_basis: Dimension::length(0.0),
+                gap: page.gap(10.0),
+                ..Style::default()
+            },
+            Visual::Group,
+            pair,
+        )?);
+    }
     ui.scene().node(
         Style {
             flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::Wrap,
             gap: page.gap(10.0),
             ..Style::default()
         },
         Visual::Group,
-        cards,
+        &pairs,
     )
+}
+
+/// macOS 的四栏：栏与栏之间留白各半、正中一条细竖线（上下缩进，不碰框边），两头的栏贴着分组框的左右留白。
+fn columns(ui: &mut Ui<Message>, page: &Page, cards: &[NodeId]) -> Result<NodeId, RenderError> {
+    let theme = &page.theme;
+    let half = page.px(14.0);
+    let mut children = Vec::with_capacity(cards.len() * 2);
+    for (index, &card) in cards.iter().enumerate() {
+        if index > 0 {
+            children.push(ui.scene().node(
+                Style {
+                    size: Size {
+                        width: Dimension::length(page.px(0.5).max(1.0)),
+                        height: Dimension::auto(),
+                    },
+                    flex_shrink: 0.0,
+                    ..Style::default()
+                },
+                Visual::solid(theme.colors.line, 0.0),
+                &[],
+            )?);
+        }
+        let side = |edge: bool| LengthPercentage::length(if edge { 0.0 } else { half });
+        children.push(ui.scene().node(
+            Style {
+                flex_direction: FlexDirection::Column,
+                flex_grow: 1.0,
+                flex_basis: Dimension::length(0.0),
+                min_size: Size {
+                    width: LengthPercentageAuto::length(0.0),
+                    height: LengthPercentageAuto::auto(),
+                },
+                padding: Rect {
+                    left: side(index == 0),
+                    right: side(index + 1 == cards.len()),
+                    ..Rect::zero()
+                },
+                ..Style::default()
+            },
+            Visual::Group,
+            &[card],
+        )?);
+    }
+    let row = ui.scene().node(
+        Style {
+            flex_direction: FlexDirection::Row,
+            padding: Rect {
+                top: LengthPercentage::length(page.px(12.0)),
+                bottom: LengthPercentage::length(page.px(12.0)),
+                ..Rect::zero()
+            },
+            ..Style::default()
+        },
+        Visual::Group,
+        &children,
+    )?;
+    group(ui, theme, &[row])
 }
 
 /// 一张数字卡：标题、大字的数，下面几行小字。
@@ -85,6 +165,17 @@ fn card(
     ];
     for line in lines {
         children.push(text(ui, page, line, theme.small, 400, colors.secondary)?);
+    }
+    if theme.look == Look::Mac {
+        return ui.scene().node(
+            Style {
+                flex_direction: FlexDirection::Column,
+                gap: page.gap(4.0),
+                ..Style::default()
+            },
+            Visual::Group,
+            &children,
+        );
     }
     let space = LengthPercentage::length(page.px(14.0));
     ui.scene().node(
@@ -134,31 +225,42 @@ fn percent(rate: f64) -> String {
 
 /// `2026年10月15日`：格子图能跨年，最多、最快的一天也可能在去年。
 fn full_date(date: jiff::civil::Date) -> String {
-    format!("{}年{}月{}日", date.year(), date.month(), date.day())
+    tr_args(
+        "stats.date",
+        &[
+            ("year", &date.year()),
+            ("month", &date.month()),
+            ("day", &date.day()),
+        ],
+    )
 }
 
 /// 还没有记录时详情里的数。
-const NONE_YET: &str = "还没有记录";
+fn none_yet() -> String {
+    tr("stats.none_yet").to_owned()
+}
 
 /// 「请求 12 次，收到 11 次，失败 1 次」，还在等的、没报用量的另说。
 fn requests_line(api: &ApiUsageStats) -> String {
     if api.requests == 0 {
-        return "还没有发过请求".to_owned();
+        return tr("stats.no_requests").to_owned();
     }
-    let mut line = format!(
-        "请求 {} 次，收到 {} 次，失败 {} 次",
-        group_digits(api.requests),
-        group_digits(api.responses),
-        group_digits(api.failures)
+    let mut line = tr_args(
+        "stats.requests",
+        &[
+            ("requests", &group_digits(api.requests)),
+            ("responses", &group_digits(api.responses)),
+            ("failures", &group_digits(api.failures)),
+        ],
     );
     let unresolved = api.unresolved_requests();
     if unresolved > 0 {
-        line += &format!("，还没有结果 {} 次", group_digits(unresolved));
+        line += &tr_args("stats.unresolved", &[("n", &group_digits(unresolved))]);
     }
     if api.unreported_usage > 0 {
-        line += &format!(
-            "；{} 次服务没报用量，不在下面的数里",
-            group_digits(api.unreported_usage)
+        line += &tr_args(
+            "stats.unreported",
+            &[("n", &group_digits(api.unreported_usage))],
         );
     }
     line
@@ -166,7 +268,13 @@ fn requests_line(api: &ApiUsageStats) -> String {
 
 /// Token 表：表头一行，累计一行。缓存输入已经算在输入里。
 fn tokens(ui: &mut Ui<Message>, page: &Page, api: &ApiUsageStats) -> Result<NodeId, RenderError> {
-    let header = ["输入", "输出", "合计", "其中缓存"].map(str::to_owned);
+    let header = [
+        "stats.token_input",
+        "stats.token_output",
+        "stats.token_total",
+        "stats.token_cached",
+    ]
+    .map(|key| tr(key).to_owned());
     let values = [
         api.input_tokens,
         api.output_tokens,
@@ -176,7 +284,7 @@ fn tokens(ui: &mut Ui<Message>, page: &Page, api: &ApiUsageStats) -> Result<Node
     .map(group_digits);
     let rows = [
         level_row(ui, page, "Token", &header, true)?,
-        level_row(ui, page, "累计", &values, false)?,
+        level_row(ui, page, tr("stats.total"), &values, false)?,
     ];
     let space = LengthPercentage::length(page.px(12.0));
     ui.scene().node(
@@ -199,15 +307,17 @@ fn tokens(ui: &mut Ui<Message>, page: &Page, api: &ApiUsageStats) -> Result<Node
 /// 「见过 120 个词，看熟 80 个；上屏过 60 个，直接打出过 3 个；近 7 天新见 12 个」
 fn vocabulary_line(summary: &VocabularySummary) -> String {
     if summary.seen == 0 {
-        return "还没见过译词：打中文时候选右侧的译词就是词汇的来源".to_owned();
+        return tr("stats.no_vocabulary").to_owned();
     }
-    format!(
-        "见过 {} 个词，看熟 {} 个；上屏过 {} 个，直接打出过 {} 个；近 7 天新见 {} 个",
-        group_digits(summary.seen),
-        group_digits(summary.familiar),
-        group_digits(summary.committed),
-        group_digits(summary.used),
-        group_digits(summary.new_this_week)
+    tr_args(
+        "stats.vocabulary_line",
+        &[
+            ("seen", &group_digits(summary.seen)),
+            ("familiar", &group_digits(summary.familiar)),
+            ("committed", &group_digits(summary.committed)),
+            ("used", &group_digits(summary.used)),
+            ("new", &group_digits(summary.new_this_week)),
+        ],
     )
 }
 
@@ -220,9 +330,9 @@ fn levels(
     let mut rows = Vec::new();
     let header: Vec<String> = LEVEL_COLUMNS
         .iter()
-        .map(|title| (*title).to_owned())
+        .map(|title| tr(title).to_owned())
         .collect();
-    rows.push(level_row(ui, page, "等级", &header, true)?);
+    rows.push(level_row(ui, page, tr("stats.level"), &header, true)?);
     for level in &vocabulary.levels {
         let values = [level.total, level.seen, level.familiar, level.committed].map(group_digits);
         rows.push(level_row(ui, page, &level.name, &values, false)?);

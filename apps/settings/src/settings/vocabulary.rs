@@ -3,6 +3,7 @@
 use bamboo_slip::TextEdit;
 
 use super::Settings;
+use crate::i18n::{tr, tr_args};
 use crate::message::{FieldId, Message};
 use crate::vocabulary::Vocabulary;
 
@@ -20,6 +21,7 @@ impl Settings {
             .get(&FieldId::VocabularySearch)
             .map(|edit| edit.text().to_owned())
             .unwrap_or_default();
+        let parent = self.window.clone();
         let Some(vocabulary) = self.vocabulary.as_mut() else {
             return;
         };
@@ -56,24 +58,28 @@ impl Settings {
             Message::VocabularyKnown(word, known) => vocabulary.set_known(&word, known),
             Message::VocabularyRemove(word) => vocabulary.remove(&word),
             Message::VocabularyClear if confirm_clear => vocabulary.clear().map(|()| {
-                self.notice = Some(("vocabulary", "生词本已清空".to_owned()));
+                self.notice = Some(("vocabulary", tr("vocabulary.cleared").to_owned()));
             }),
             Message::VocabularyClear => {
                 vocabulary.confirm_clear = true;
                 Ok(())
             }
-            Message::VocabularyExport(format) => match vocabulary.export(format, &query) {
-                Ok(Some(path)) => {
-                    self.notice =
-                        Some(("vocabulary-export", format!("已导出到 {}", path.display())));
-                    Ok(())
+            Message::VocabularyExport(format) => {
+                match vocabulary.export(format, &query, parent.as_ref()) {
+                    Ok(Some(path)) => {
+                        self.notice = Some((
+                            "vocabulary-export",
+                            tr_args("vocabulary.exported", &[("path", &path.display())]),
+                        ));
+                        Ok(())
+                    }
+                    Ok(None) => Ok(()),
+                    Err(error) => {
+                        self.notice = Some(("vocabulary-export", error));
+                        Ok(())
+                    }
                 }
-                Ok(None) => Ok(()),
-                Err(error) => {
-                    self.notice = Some(("vocabulary-export", error));
-                    Ok(())
-                }
-            },
+            }
             _ => Ok(()),
         };
         if let Err(error) = result {

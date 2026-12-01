@@ -7,6 +7,9 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -16,47 +19,57 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
 import app.qingjian.inputmethod.R
 import app.qingjian.inputmethod.candidates.CandidateBarView
-import app.qingjian.inputmethod.candidates.Toolbar
 import app.qingjian.inputmethod.clipboard.ClipboardImageProvider
+import app.qingjian.inputmethod.clipboard.ClipboardImageSaver
+import app.qingjian.inputmethod.clipboard.sync.ClipboardSync
 import app.qingjian.inputmethod.clipboard.ClipboardWatcher
-import app.qingjian.inputmethod.cloud.CloudConfig
-import app.qingjian.inputmethod.cloud.Network
-import app.qingjian.inputmethod.cloud.SecretStore
+import app.qingjian.inputmethod.clipboard.sync.NeonEdgeView
+import org.json.JSONObject
+import app.qingjian.inputmethod.contacts.ContactsSync
+import app.qingjian.inputmethod.core.AppLog
 import app.qingjian.inputmethod.core.Engine
+import app.qingjian.inputmethod.core.InputOptions
 import app.qingjian.inputmethod.core.frame.Candidate
 import app.qingjian.inputmethod.core.store.ClipboardStore
 import app.qingjian.inputmethod.core.store.PhraseItem
-import app.qingjian.inputmethod.core.store.PhraseRules
 import app.qingjian.inputmethod.core.store.Shuangpin
 import app.qingjian.inputmethod.keyboard.KeyboardView
+import app.qingjian.inputmethod.keyboard.ShiftState
 import app.qingjian.inputmethod.keyboard.layout.Key
 import app.qingjian.inputmethod.keyboard.layout.KeyboardLayout
+import app.qingjian.inputmethod.panel.CursorMove
 import app.qingjian.inputmethod.panel.PanelActions
 import app.qingjian.inputmethod.panel.PanelKind
 import app.qingjian.inputmethod.panel.VoicePanel
-import app.qingjian.inputmethod.panel.clipboard.ClipboardPanel
 import app.qingjian.inputmethod.panel.editor.FloatingEditor
-import app.qingjian.inputmethod.panel.editor.PhraseEditor
 import app.qingjian.inputmethod.service.input.Composer
 import app.qingjian.inputmethod.service.input.Language
 import app.qingjian.inputmethod.service.input.enterLabel
 import app.qingjian.inputmethod.service.input.wantsDirectInput
+import app.qingjian.inputmethod.service.input.wantsPlainPunctuation
+import app.qingjian.inputmethod.service.input.wantsNumbers
 import app.qingjian.inputmethod.service.input.wantsPrivacy
 import app.qingjian.inputmethod.settings.BottomAction
+import app.qingjian.inputmethod.settings.GameKeyboard
 import app.qingjian.inputmethod.settings.Settings
-import app.qingjian.inputmethod.settings.page.KeyboardSettingsActivity
-import app.qingjian.inputmethod.theme.Palette
+import app.qingjian.inputmethod.settings.ToolbarTool
+import app.qingjian.inputmethod.settings.home.MainActivity
+import app.qingjian.inputmethod.settings.page.VoiceSettingsActivity
 import app.qingjian.inputmethod.translate.QuickTranslate
-import app.qingjian.inputmethod.translate.TranslateBar
-import app.qingjian.inputmethod.voice.VoiceConfig
 import app.qingjian.inputmethod.voice.VoiceInput
+import kotlin.concurrent.thread
 
 /** 输入法服务：管生命周期、设置与视图，输入逻辑在 [Composer]。 */
 class QingjianInputMethodService :
-    InputMethodService(), Composer.Host, CandidateBarView.Listener, KeyboardView.Listener, PanelActions, VoiceInput.Host {
+    InputMethodService(), Composer.Host, CandidateBarView.Listener, KeyboardView.Listener, PanelActions, VoiceInput.Host,
+    GameMode.Host, FloatingEditors.Host {
     private lateinit var engine: Engine
     private lateinit var composer: Composer
     private var panel: InputPanel? = null
+
+    private val game = GameMode(this, this)
+
+    private lateinit var cloud: CloudServices
 
     /** 当前输入框的回车键文字，见 [enterLabel]。 */
     private var enterLabel: String? = null
@@ -73,8 +86,27 @@ class QingjianInputMethodService :
 
     private val clipboardWatcher by lazy { ClipboardWatcher(this) }
 
+    private var neon: NeonEdgeView? = null
+
+    /** 同步的事件：键盘边缘亮灯，收到内容后开着的剪贴板面板重读。 */
+    private val syncListener = object : ClipboardSync.Listener {
+        override fun onSyncEvent(type: String, event: JSONObject) {
+            val glow = neon?.takeIf { ClipboardSync.neonEnabled(this@QingjianInputMethodService) }
+            when (type) {
+                "started" -> glow?.start()
+                "progress" -> glow?.speed(event.optLong("speed"))
+                "finished" -> {
+                    glow?.finish(true)
+                    panel?.refreshClipboard()
+                }
+                "failed" -> glow?.finish(false)
+            }
+        }
+    }
+
     /** 浮在键盘上方接管打字的编辑条（常用语编辑框、快捷翻译）；null 是没开。 */
-    private var editor: FloatingEditor? = null
+    private lateinit var editors: FloatingEditors
+    private val editor: FloatingEditor? get() = if (::editors.isInitialized) editors.current else null
 
     private lateinit var quickTranslate: QuickTranslate
 
@@ -84,48 +116,48 @@ class QingjianInputMethodService :
     /** 返回键关了面板，它的抬起也要吞掉。 */
     private var backConsumed = false
 
+    /** 输入框里的选区（[onUpdateSelection] 跟着改）；两头相同是没选中字，编辑板据此亮或灰复制、剪切。 */
+    private var selectionStart = 0
+    private var selectionEnd = 0
+
+    /** 编辑板选字时不动的那一头；另一头跟着方向键走。 */
+    private var selectionAnchor = 0
+
     /** 自己写设置（拖完高度）时不重建键盘。 */
     private var writingSettings = false
 
+    override fun writeSettings(block: () -> Unit) {
+        writingSettings = true
+        try {
+            block()
+        } finally {
+            writingSettings = false
+        }
+    }
+
     /** 设置页改了就重建键盘，开着键盘能马上看到。 */
     private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        contacts.sync()
         if (!writingSettings) setInputView(onCreateInputView())
     }
 
-    /** 云端配置（地址、模型、密钥）在设置页改了，云联想、释义兜底跟着换。 */
-    private val cloudListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> syncCloud() }
-
-    /** 「语音识别」设置页改了，识别方跟着换。 */
-    private val voiceListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> syncVoice() }
-
-    /** 「语音识别」配好了就交给引擎；解密钥走 Keystore，配置没变 [Engine] 不重交。 */
-    private fun syncVoice() {
-        engine.setVoice(VoiceConfig.load(this))
-    }
-
-    /**
-     * 按设置接云端：释义兜底开着就交配置；云联想开着且网络允许（「只在 Wi-Fi 下使用」）就连联想一起开。
-     * 两样都不要时不去接，等快捷翻译用到再接（[translate]）；之前开着联想、现在不该开了就退回只翻译。
-     * 配置没变 [Engine] 不重交。返回能不能翻译。
-     */
-    private fun syncCloud(settings: Settings = Settings.load(this), translate: Boolean = false): Boolean {
-        // 解密钥要走 Keystore，用到才读
-        val cloud by lazy { CloudConfig.load(this) }
-        engine.setGlossFill(if (settings.glossFill) cloud else null)
-        val predict = settings.cloudPredict && (!settings.cloudWifiOnly || Network.onWifi(this))
-        if (!predict && !translate && !engine.predicting) return engine.cloudConnected
-        return engine.setCloud(cloud, predict)
-    }
+    /** 通讯录里的名字（设置里开了才读）。 */
+    private lateinit var contacts: ContactsSync
 
     override fun onCreate() {
         super.onCreate()
+        AppLog.info("ime create")
         engine = Engine(this) {
             composer.onEngineReady()
-            syncCloud()
-            syncVoice()
+            cloud.sync()
+            cloud.syncVoice()
+            contacts.sync()
         }
+        contacts = ContactsSync(this, engine)
+        cloud = CloudServices(this, engine)
         composer = Composer(engine, this)
         quickTranslate = QuickTranslate(engine) { currentInputConnection }
+        editors = FloatingEditors(this, engine, composer, cloud, quickTranslate, this)
         voice = VoiceInput(this, engine, this)
         Settings.load(this).let { settings ->
             composer.restoreLanguages(
@@ -134,17 +166,20 @@ class QingjianInputMethodService :
             )
         }
         Settings.preferences(this).registerOnSharedPreferenceChangeListener(settingsListener)
-        SecretStore.prefs(this).registerOnSharedPreferenceChangeListener(cloudListener)
-        VoiceConfig.prefs(this).registerOnSharedPreferenceChangeListener(voiceListener)
+        cloud.start()
         clipboardWatcher.onChanged = { panel?.refreshClipboard() }
         clipboardWatcher.start()
+        ClipboardSync.addListener(syncListener)
+        ClipboardSync.apply(this)
     }
 
     override fun onDestroy() {
+        AppLog.info("ime destroy")
         clipboardWatcher.stop()
+        contacts.stop()
+        ClipboardSync.removeListener(syncListener)
         Settings.preferences(this).unregisterOnSharedPreferenceChangeListener(settingsListener)
-        SecretStore.prefs(this).unregisterOnSharedPreferenceChangeListener(cloudListener)
-        VoiceConfig.prefs(this).unregisterOnSharedPreferenceChangeListener(voiceListener)
+        cloud.stop()
         engine.close()
         super.onDestroy()
     }
@@ -152,17 +187,25 @@ class QingjianInputMethodService :
     override fun onCreateInputView(): View {
         // 键盘重建，开着的语音面板跟着没了
         voice.cancel()
-        val settings = Settings.load(this)
+        val target = game.target()
+        AppLog.info("create input view${if (target != null) " (game keyboard)" else ""}")
+        val gameSettings = target?.let { GameKeyboard.load(this) }
+        val settings = Settings.load(this).let { settings ->
+            gameSettings ?: return@let settings
+            settings.copy(heightPercent = gameSettings.size.heightPercent, fullscreenAdapt = false)
+        }
         composer.layout = settings.layout
         composer.traditional = settings.traditional
         composer.keepChinese = settings.keepChinese
         composer.shuangpinScheme = settings.shuangpinScheme
         composer.shuangpinRawPreedit = settings.shuangpinRawPreedit
         composer.wubiMixed = settings.wubiMixed
-        composer.options = settings.inputOptions
+        composer.options = settings.inputOptions.let { options ->
+            if (gameSettings?.glosses == false) options.copy(learningLanguage = InputOptions.LEARNING_OFF) else options
+        }
         composer.englishCandidates = settings.englishCandidates
         engine.setAppearance(settings.theme, settings.textSize.scale)
-        syncCloud(settings)
+        cloud.sync(settings)
         // 布局没变时 layout 的 setter 不会重设方案，双拼方案、混输这些改了也得补上
         composer.applyScheme()
         val panel = InputPanel(
@@ -171,14 +214,44 @@ class QingjianInputMethodService :
             keyboardListener = this,
             actions = this,
             onBottomAction = ::onBottomAction,
+            floating = target != null,
         )
         this.panel = panel
         showKeyboard()
         showSideItems(emptyList())
         reopenPanel?.let(panel::open)
         reopenPanel = null
+        game.wrap(target, settings, gameSettings, panel.view)?.let { frame ->
+            neon = null
+            return frame
+        }
+        val glow = NeonEdgeView(this)
+        neon = glow
+        panel.addOverlay(glow)
         return panel.view
     }
+
+    /** 游戏键盘不进横屏的全屏编辑（那会盖住游戏），其余照系统的判断。 */
+    override fun onEvaluateFullscreenMode(): Boolean = game.target() == null && super.onEvaluateFullscreenMode()
+
+    override fun onComputeInsets(outInsets: Insets) {
+        super.onComputeInsets(outInsets)
+        game.computeInsets(outInsets, window.window?.decorView?.height)
+    }
+
+    override val editorPackage: String? get() = currentInputEditorInfo?.packageName
+
+    override fun rebuild() {
+        closePanel()
+        setInputView(onCreateInputView())
+        updateFullscreenMode()
+    }
+
+    override fun hide() = onHideKeyboard()
+
+    override val gameKeyboard: Boolean? get() = game.enabledHere
+
+    override fun toggleGameKeyboard() = game.toggle()
 
     /** 深浅色跟着系统变。 */
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -189,17 +262,55 @@ class QingjianInputMethodService :
     override fun onStartInput(attribute: EditorInfo, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
         composer.directInput = attribute.wantsDirectInput()
+        composer.plainPunctuation = attribute.wantsPlainPunctuation()
         composer.privateInput = attribute.wantsPrivacy()
         enterLabel = attribute.enterLabel()
         panel?.keyboard?.enterLabel = enterLabel
-        composer.abandon()
+        selectionStart = attribute.initialSelStart
+        selectionEnd = attribute.initialSelEnd
+        if (!(restarting && composer.resume())) composer.abandon()
+        if (attribute.wantsNumbers()) composer.showNumbers()
     }
 
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        AppLog.info(
+            "start input view: ${info.packageName}, inputType 0x${Integer.toHexString(info.inputType)}, " +
+                "imeOptions 0x${Integer.toHexString(info.imeOptions)}, restarting $restarting",
+        )
+        game.rememberLandscapeApp(info.packageName)
+        if (panel?.stale() == true || game.target() != game.packageName) {
+            setInputView(onCreateInputView())
+            updateFullscreenMode()
+        }
         // 网络可能换了（「只在 Wi-Fi 下使用」）
-        syncCloud()
+        cloud.sync()
+        // 上次读通讯录时系统给了空结果（「仅在使用中允许」时后台读不到），键盘弹出时再读
+        contacts.retryIfEmpty()
         clipboardWatcher.capture()
+        // 进程可能刚被系统杀过又拉起，或开关刚改过；顺便补一轮
+        ClipboardSync.apply(this)
+        ClipboardSync.changed()
+    }
+
+    /** 系统问「该不该显示键盘」：接着实体键盘时缺省不显示，有时候弹不出来先看这一条。 */
+    override fun onEvaluateInputViewShown(): Boolean {
+        val shown = super.onEvaluateInputViewShown()
+        if (!shown) {
+            val config = resources.configuration
+            AppLog.warn("input view not shown: keyboard ${config.keyboard}, hardKeyboardHidden ${config.hardKeyboardHidden}")
+        }
+        return shown
+    }
+
+    override fun onWindowShown() {
+        super.onWindowShown()
+        AppLog.info("window shown")
+    }
+
+    override fun onWindowHidden() {
+        super.onWindowHidden()
+        AppLog.info("window hidden")
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
@@ -218,6 +329,9 @@ class QingjianInputMethodService :
         super.onUpdateSelection(
             oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd,
         )
+        selectionStart = minOf(newSelStart, newSelEnd)
+        selectionEnd = maxOf(newSelStart, newSelEnd)
+        panel?.refreshEdit()
         if (editor != null) return
         val moved = newSelStart != candidatesEnd || newSelEnd != candidatesEnd
         if (candidatesEnd != -1 && moved) composer.onCursorMovedAway()
@@ -227,10 +341,10 @@ class QingjianInputMethodService :
     // 编辑条开着时打的字进编辑条
     override val connection: InputConnection? get() = editor?.connection ?: currentInputConnection
 
-    override var shifted: Boolean
-        get() = panel?.keyboard?.shifted == true
+    override var shift: ShiftState
+        get() = panel?.keyboard?.shift ?: ShiftState.OFF
         set(value) {
-            panel?.keyboard?.shifted = value
+            panel?.keyboard?.shift = value
         }
 
     override fun sendKey(keyCode: Int) = editor?.onKey(keyCode) ?: sendDownUpKeyEvents(keyCode)
@@ -242,21 +356,30 @@ class QingjianInputMethodService :
         shownCandidates = candidates
         panel?.bar?.show(preedit, candidates)
         if (panel?.openPanel == PanelKind.CANDIDATES) {
-            if (candidates.isEmpty()) closePanel() else panel?.showCandidates(preedit, candidates)
+            // 组句结束（preedit 已空）即自动收起展开面板回到主键盘，即使上屏后联想仍带出了 candidates
+            if (preedit.isEmpty() || candidates.isEmpty()) {
+                closePanel()
+            } else {
+                panel?.showCandidates(preedit, candidates, composer.singleChars)
+            }
         }
     }
 
     override fun onExpand() {
         openPanel(PanelKind.CANDIDATES)
-        panel?.showCandidates(shownPreedit, shownCandidates)
+        panel?.showCandidates(shownPreedit, shownCandidates, composer.singleChars)
     }
 
     override fun selectCandidate(index: Int) = composer.select(index)
 
+    override fun toggleSingleChars() = composer.toggleSingleChars()
+
     override fun clearComposition() = composer.onKey(Key.Clear)
 
     override fun showKeyboard() {
-        val keyboard = panel?.keyboard ?: return
+        val panel = panel ?: return
+        val keyboard = panel.keyboard
+        val settings = panel.settings
         keyboard.chinese = composer.chinese
         keyboard.languageLabel = composer.language.key
         keyboard.languageHint = composer.partner.key
@@ -266,16 +389,22 @@ class QingjianInputMethodService :
         val fullWidth = composer.options.fullWidthPunctuation
         // 滑行只给拼音全键盘与英文键盘（常用语编辑条的英文键盘也算）：双拼、五笔、日语的字母不是这样拼词的
         keyboard.swipeLayout = composer.page == Composer.Page.LETTERS && (
-            editor?.lettersOnly == true || (!composer.nineKey && !composer.zhuyin && !composer.shuangpin && !composer.wubi && !composer.japanese)
+            editor?.lettersOnly == true || (!composer.nineKey && !composer.fourteenKey && !composer.zhuyin && !composer.shuangpin && !composer.wubi && !composer.japanese)
         )
         when {
             composer.page == Composer.Page.NUMBERS -> keyboard.setRows(KeyboardLayout.numbers(), side = true)
             composer.page == Composer.Page.SYMBOLS -> keyboard.setRows(KeyboardLayout.symbols(composer.chinese, fullWidth))
             // 常用语的输入码只收字母，九宫格、注音打不出来，换成英文全键盘
             editor?.lettersOnly == true -> keyboard.setRows(KeyboardLayout.qwerty(chinese = false))
-            composer.nineKey -> keyboard.setRows(KeyboardLayout.nineKey(fullWidth), side = true)
+            composer.nineKey -> keyboard.setRows(KeyboardLayout.nineKey(), side = true)
+            composer.fourteenKey -> keyboard.setRows(KeyboardLayout.fourteenKey(fullWidth))
             composer.zhuyin -> keyboard.setRows(KeyboardLayout.zhuyin(fullWidth))
-            composer.shuangpin -> keyboard.setRows(KeyboardLayout.shuangpin(Shuangpin.keycaps(composer.shuangpinScheme), fullWidth))
+            composer.shuangpin -> keyboard.setRows(
+                KeyboardLayout.shuangpin(
+                    Shuangpin.keycaps(composer.shuangpinScheme), composer.shuangpinScheme, fullWidth,
+                    hints = settings.shuangpinHints,
+                ),
+            )
             else -> keyboard.setRows(KeyboardLayout.qwerty(composer.chinese, composer.japanese, fullWidth))
         }
         showSideItems(emptyList())
@@ -291,7 +420,7 @@ class QingjianInputMethodService :
         )
     }
 
-    override fun onKey(key: Key) = composer.onKey(key)
+    override fun onKey(key: Key, repeat: Boolean) = composer.onKey(key, repeat)
 
     override fun onKeyChoice(text: String) = composer.onKeyChoice(text)
 
@@ -299,12 +428,12 @@ class QingjianInputMethodService :
 
     /** 语言换了：记进设置（自己写的不重建键盘），中英键跟着重画。 */
     override fun onLanguageChanged() {
-        writingSettings = true
-        Settings.preferences(this).edit()
-            .putString(Settings.KEY_LANGUAGE, composer.language.name)
-            .putString(Settings.KEY_PARTNER, composer.partner.name)
-            .commit()
-        writingSettings = false
+        writeSettings {
+            Settings.preferences(this).edit()
+                .putString(Settings.KEY_LANGUAGE, composer.language.name)
+                .putString(Settings.KEY_PARTNER, composer.partner.name)
+                .commit()
+        }
         showKeyboard()
     }
 
@@ -314,6 +443,8 @@ class QingjianInputMethodService :
 
     override fun onSelect(index: Int) = composer.select(index)
 
+    override fun onMoveCaret(index: Int) = composer.moveCaret(index)
+
     override fun onSelectTranslation(index: Int, sense: Int) = composer.selectTranslation(index, sense)
 
     override fun onForget(index: Int) = composer.forget(index)
@@ -322,17 +453,21 @@ class QingjianInputMethodService :
 
     override fun openSymbolPanel() = openPanel(PanelKind.SYMBOLS)
 
-    override fun onToolbar(action: Toolbar.Action) = when (action) {
-        Toolbar.Action.FUNCTIONS -> openPanel(PanelKind.FUNCTIONS)
-        Toolbar.Action.EMOJI -> openPanel(PanelKind.EMOJI)
-        Toolbar.Action.KEYBOARDS -> openPanel(PanelKind.KEYBOARDS)
-        Toolbar.Action.VOICE -> voiceInput()
-        Toolbar.Action.SYMBOLS -> openPanel(PanelKind.SYMBOLS)
-        Toolbar.Action.CLIPBOARD -> clipboard()
-        Toolbar.Action.TRANSLATE -> toggleTranslate()
-        Toolbar.Action.RESIZE -> startResize()
-        Toolbar.Action.HIDE_KEYBOARD -> onHideKeyboard()
+    override fun onToolbar(tool: ToolbarTool) = when (tool) {
+        ToolbarTool.EMOJI -> openPanel(PanelKind.EMOJI)
+        ToolbarTool.KEYBOARDS -> openPanel(PanelKind.KEYBOARDS)
+        ToolbarTool.VOICE -> voiceInput()
+        ToolbarTool.SYMBOLS -> openPanel(PanelKind.SYMBOLS)
+        ToolbarTool.CLIPBOARD -> clipboard()
+        ToolbarTool.TRANSLATE -> toggleTranslate()
+        ToolbarTool.RESIZE -> startResize()
+        ToolbarTool.PHRASES -> openPanel(PanelKind.PHRASES)
+        ToolbarTool.SWITCH_INPUT_METHOD -> switchInputMethod()
+        ToolbarTool.SETTINGS -> openSettings()
+        ToolbarTool.EDIT -> openPanel(PanelKind.EDIT)
     }
+
+    override fun openFunctions() = openPanel(PanelKind.FUNCTIONS)
 
     override fun openPanel(kind: PanelKind) {
         panel?.open(kind)
@@ -340,12 +475,65 @@ class QingjianInputMethodService :
 
     override fun closePanel() {
         // 返回键关的是语音面板：这一段不要了
-        if (voice.active) voice.cancel() else panel?.close()
+        if (voice.active) {
+            voice.cancel()
+            return
+        }
+        val candidates = panel?.openPanel == PanelKind.CANDIDATES
+        panel?.close()
+        // 单字是展开面板里的筛选：收起就回到全部候选
+        if (candidates && composer.singleChars) composer.toggleSingleChars()
     }
 
     override fun commitText(text: String) = composer.commitPanelText(text)
 
+    override fun commitSymbol(text: String) = composer.commitPanelSymbol(text)
+
     override fun deleteBackward() = composer.onKey(Key.Backspace)
+
+    /**
+     * 交给输入框当方向键处理：上下要按排版走（第一行再上是行首、最后一行再下是行尾），只有输入框自己算得出；
+     * 选着时模拟按住 Shift 再按方向键，同接着实体键盘时的选字（文本框认的是按住的 Shift，不是按键事件上的标记），
+     * 开头 / 结尾是 Ctrl + Home / End。
+     * 走动的那头已经在最前（最后）时不再往前（往后）发：输入框不收的方向键系统拿去挪焦点，会跳到别的控件上、键盘也跟着收起。
+     */
+    override fun moveCursor(move: CursorMove, selecting: Boolean) {
+        val connection = connection ?: return
+        if (!selecting || selectionStart == selectionEnd || selectionAnchor != selectionStart && selectionAnchor != selectionEnd) {
+            selectionAnchor = selectionStart
+        }
+        val backward = move == CursorMove.LEFT || move == CursorMove.UP || move == CursorMove.START
+        // 不选时有选区，方向键只是把它收起来，不会走到边上
+        val collapsed = selectionStart == selectionEnd
+        val atEdge = when {
+            !selecting && !collapsed -> false
+            backward -> (collapsed || selectionAnchor == selectionEnd) && connection.getTextBeforeCursor(1, 0).isNullOrEmpty()
+            else -> (collapsed || selectionAnchor == selectionStart) && connection.getTextAfterCursor(1, 0).isNullOrEmpty()
+        }
+        if (atEdge) return
+        val code = when (move) {
+            CursorMove.LEFT -> KeyEvent.KEYCODE_DPAD_LEFT
+            CursorMove.RIGHT -> KeyEvent.KEYCODE_DPAD_RIGHT
+            CursorMove.UP -> KeyEvent.KEYCODE_DPAD_UP
+            CursorMove.DOWN -> KeyEvent.KEYCODE_DPAD_DOWN
+            CursorMove.START -> KeyEvent.KEYCODE_MOVE_HOME
+            CursorMove.END -> KeyEvent.KEYCODE_MOVE_END
+        }
+        val shift = if (selecting) KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON else 0
+        val ctrl = if (move == CursorMove.START || move == CursorMove.END) KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON else 0
+        val now = SystemClock.uptimeMillis()
+        fun send(action: Int, key: Int, meta: Int) = connection.sendKeyEvent(KeyEvent(now, now, action, key, 0, meta))
+        if (selecting) send(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SHIFT_LEFT, shift)
+        send(KeyEvent.ACTION_DOWN, code, shift or ctrl)
+        send(KeyEvent.ACTION_UP, code, shift or ctrl)
+        if (selecting) send(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_SHIFT_LEFT, 0)
+    }
+
+    override fun editText(id: Int) {
+        connection?.performContextMenuAction(id)
+    }
+
+    override val hasSelection: Boolean get() = selectionStart != selectionEnd
 
     override fun startResize() {
         closePanel()
@@ -381,6 +569,11 @@ class QingjianInputMethodService :
         Settings.preferences(this).edit().putBoolean(key, on).apply()
     }
 
+    override fun setChoice(key: String, value: String) {
+        reopenPanel = panel?.openPanel
+        Settings.preferences(this).edit().putString(key, value).apply()
+    }
+
     /** 面板开着时系统返回键先关面板。 */
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK && event.repeatCount == 0 && panel?.openPanel != null) {
@@ -401,7 +594,8 @@ class QingjianInputMethodService :
 
     override fun openSettings() {
         startActivity(
-            Intent(this, KeyboardSettingsActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
         )
     }
 
@@ -429,6 +623,20 @@ class QingjianInputMethodService :
     override fun phrasesChanged() = engine.reloadPhrases(ClipboardStore.userDir(this))
 
     override fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+
+    override fun voiceNeedsSetup() = needsSetup(getString(R.string.voice_needs_setup), VoiceSettingsActivity::class.java)
+
+    /**
+     * 要先配好才能用的功能（语音、快捷翻译）：在工具栏的位置放一句提示，点它打开 [page]；
+     * 不只弹 toast：toast 一闪就过，也没有去设置的路。键盘没建起来时退回 toast。
+     */
+    override fun needsSetup(message: String, page: Class<*>) {
+        val bar = panel?.bar ?: return toast(message)
+        closePanel()
+        bar.showNotice(message) {
+            startActivity(Intent(this, page).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+    }
 
     override fun composeText(text: String) {
         currentInputConnection?.setComposingText(text, 1)
@@ -460,83 +668,34 @@ class QingjianInputMethodService :
         toast("这里不能直接发图片，已放进剪贴板，长按输入框粘贴")
     }
 
-    /** 加 / 改常用语：收起面板，键盘上方摆编辑框，打的字进编辑框；完成或收起回常用语页。 */
-    override fun editPhrase(phrase: PhraseItem?, group: String) {
-        closeEditor()
-        closePanel()
-        composer.abandon()
-        val groups = ClipboardStore.phrases(this).groups.let { if (group in it) it else it + group }
-        val editor = PhraseEditor(
-            this, Palette.of(this), groups, phrase, group,
-            onDone = { text, chosenGroup, code ->
-                if (phrase == null) {
-                    ClipboardStore.addPhrase(this, text, chosenGroup, code)
-                } else {
-                    ClipboardStore.updatePhrase(this, phrase.index, text, chosenGroup, code)
+    override fun saveImage(path: String) {
+        val main = Handler(Looper.getMainLooper())
+        val app = applicationContext
+        thread(name = "qingjian-save-image") {
+            val outcome = ClipboardImageSaver.save(app, path)
+            main.post {
+                when (outcome) {
+                    ClipboardImageSaver.Outcome.Saved -> toast("已保存到相册")
+                    is ClipboardImageSaver.Outcome.Failed -> toast(outcome.message)
                 }
-                if (text.isNotBlank()) ClipboardPanel.lastGroup = chosenGroup.trim().ifEmpty { PhraseRules.defaultGroup }
-                phrasesChanged()
-                closeEditor()
-                openPanel(PanelKind.PHRASES)
-            },
-            onCancel = {
-                closeEditor()
-                openPanel(PanelKind.PHRASES)
-            },
-            onFocusCode = { code ->
-                composer.abandon()
-                composer.directInput = code || currentInputEditorInfo?.wantsDirectInput() == true
-                showKeyboard()
-            },
-        )
-        engine.setMetered(false)
-        this.editor = editor
+            }
+        }
+    }
+
+    override val wantsDirectInput: Boolean get() = currentInputEditorInfo?.wantsDirectInput() == true
+
+    override fun showEditor(editor: View?) {
         panel?.showEditor(editor)
     }
 
-    /**
-     * 工具栏的翻译：开快捷翻译条（再点一下收起，译文留着）。没配云端就提示去设置。
-     * 方向胶囊写学习语言。
-     */
-    private fun toggleTranslate() {
-        if (editor is TranslateBar) {
-            closeEditor()
-            return
-        }
-        if (!syncCloud(translate = true)) {
-            toast(getString(R.string.translate_no_cloud))
-            return
-        }
-        closeEditor()
-        closePanel()
-        composer.abandon()
-        val bar = TranslateBar(
-            this, Palette.of(this), partner = "英",
-            onSource = quickTranslate::onSource,
-            onConfirm = { closeEditor() },
-            onCancel = {
-                quickTranslate.discard()
-                closeEditor()
-            },
-        )
-        quickTranslate.bar = bar
-        engine.setMetered(false)
-        editor = bar
-        panel?.showEditor(bar)
-        showKeyboard()
-    }
+    override fun editPhrase(phrase: PhraseItem?, group: String) = editors.editPhrase(phrase, group)
+
+    override fun editClip(index: Int, text: String) = editors.editClip(index, text)
+
+    private fun toggleTranslate() = editors.toggleTranslate()
 
     private fun closeEditor() {
-        if (editor == null) return
-        // 快捷翻译收起（确定、再点图标、换输入框）都把已有的译文落定；取消在这之前已经撤掉了
-        if (editor is TranslateBar) quickTranslate.finish()
-        composer.abandon()
-        // 编辑条里打的字不进应用，不算「打了多少字」；收起后照常记
-        engine.setMetered(true)
-        editor = null
-        composer.directInput = currentInputEditorInfo?.wantsDirectInput() == true
-        panel?.showEditor(null)
-        showKeyboard()
+        if (::editors.isInitialized) editors.close()
     }
 
     /** 工具栏的话筒、全面屏底栏的语音键：点一下开始说，说完点「完成」。 */
@@ -551,6 +710,10 @@ class QingjianInputMethodService :
     override fun onVoiceRelease(cancel: Boolean) = voice.release(cancel)
 
     override fun onSwipe(input: String) = composer.onSwipe(input)
+
+    override fun onBackspaceDown() = composer.onBackspaceDown()
+
+    override fun onClearBefore() = composer.clearBefore()
 
     // 回车键写的字（发送、搜索…）照搬到面板右边的键上；多行框没有动作，写「完成」
     override fun openVoicePanel(actions: VoicePanel.Actions): VoicePanel? =
@@ -585,9 +748,7 @@ class QingjianInputMethodService :
         keyboard.setHeightPercent(percent)
         if (done) {
             resizeFrom = null
-            writingSettings = true
-            Settings.preferences(this).edit().putInt(Settings.KEY_HEIGHT, percent).commit()
-            writingSettings = false
+            writeSettings { Settings.preferences(this).edit().putInt(Settings.KEY_HEIGHT, percent).commit() }
         }
     }
 }

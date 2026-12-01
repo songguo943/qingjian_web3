@@ -8,8 +8,19 @@ use bamboo_slip::Waker;
 use qingjian_platform::UpdateConfig;
 use qingjian_update::{Available, Checker, UpdateError, UpdateState};
 
+use crate::i18n::{tr, tr_args};
+
 /// 本程序与输入法同一个版本号，按它判断有没有新版。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 关于页与诊断信息里写的版本：开发版接上打包脚本编译时塞进来的构建标识（`QINGJIAN_BUILD`，git 短哈希与日期），
+/// 与安装包文件名一样是 `0.3.6-dev-1a2b3c4`，看得出装的是哪个提交；正式版只写版本号。
+pub fn version_label() -> String {
+    match option_env!("QINGJIAN_BUILD") {
+        Some(build) if VERSION.ends_with("-dev") => format!("{VERSION}-{build}"),
+        _ => VERSION.to_owned(),
+    }
+}
 
 /// `None` 是本地开发版，不查。
 type Outcome = Option<Result<UpdateState, UpdateError>>;
@@ -27,7 +38,7 @@ pub struct UpdateCheck {
 
 impl UpdateCheck {
     pub fn load() -> Self {
-        let path = crate::system::paths::user_dir().map(|dir| dir.join("update.json"));
+        let path = crate::system::paths::user_dirs().map(|dirs| dirs.cache().join("update.json"));
         let state = path.as_deref().map(UpdateState::load).unwrap_or_default();
         Self {
             path,
@@ -48,9 +59,9 @@ impl UpdateCheck {
 
     pub fn start(&mut self, config: &UpdateConfig, waker: Option<Waker>) -> Result<(), String> {
         if Checker::is_dev_version(VERSION) {
-            return Err("本地开发版，不检查更新".to_owned());
+            return Err(tr("update.dev").to_owned());
         }
-        let path = self.path.clone().ok_or("找不到数据目录")?;
+        let path = self.path.clone().ok_or(tr("common.no_data_dir"))?;
         self.running = true;
         let config = config.clone();
         let result = Arc::clone(&self.result);
@@ -71,16 +82,16 @@ impl UpdateCheck {
         let outcome = self.result.lock().ok()?.take()?;
         self.running = false;
         Some(match outcome {
-            None => "本地开发版，不检查更新".to_owned(),
+            None => tr("update.dev").to_owned(),
             Some(Err(error)) => {
                 tracing::warn!(%error, "检查更新失败");
-                format!("检查失败：{error}")
+                tr_args("update.failed", &[("error", &error)])
             }
             Some(Ok(state)) => {
                 self.state = state;
                 match self.available(config) {
-                    Some(found) => format!("有新版本 {}", found.version),
-                    None => "已是最新版本".to_owned(),
+                    Some(found) => tr_args("update.available", &[("version", &found.version)]),
+                    None => tr("update.latest").to_owned(),
                 }
             }
         })

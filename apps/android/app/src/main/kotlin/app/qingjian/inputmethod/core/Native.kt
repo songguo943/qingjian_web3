@@ -6,6 +6,14 @@ internal object Native {
         System.loadLibrary("qingjian_android")
     }
 
+    /** 日志接到 logcat 并写进 [logDir]，见 [AppLog]。 */
+    external fun initLogging(logDir: String)
+
+    external fun setVerboseLog(on: Boolean)
+
+    /** [level]：0 错误、1 警告、2 信息、其余调试。 */
+    external fun log(level: Int, message: String)
+
     /** 失败返回 0，原因在 logcat（标签 qingjian）。 */
     external fun create(dataDir: String, userDir: String): Long
 
@@ -16,7 +24,7 @@ internal object Native {
 
     external fun push(handle: Long, codePoint: Int): String?
 
-    external fun backspace(handle: Long): String?
+    external fun backspace(handle: Long, repeat: Boolean): String?
 
     /** 滑完一笔（`{points, keys}` 的 JSON，像素）：解出的字母进组句，回一帧。 */
     external fun swipe(handle: Long, input: String): String?
@@ -26,6 +34,12 @@ internal object Native {
 
     external fun select(handle: Long, index: Int): String?
 
+    /** 展开面板的「全部 / 单字」：切换这段组句的单字模式。 */
+    external fun toggleSingleChars(handle: Long): String?
+
+    /** 点了拼音行第 [index] 个字之后：拼音里的光标挪过去。 */
+    external fun moveCaret(handle: Long, index: Int): String?
+
     external fun selectTranslation(handle: Long, index: Int, sense: Int): String?
 
     external fun forget(handle: Long, index: Int): String?
@@ -34,7 +48,14 @@ internal object Native {
 
     external fun clear(handle: Long): String?
 
-    external fun setNineKey(handle: Long, on: Boolean): String?
+    /** 删除键上划清掉了光标前的 [text]（壳已经删了）：帧里放一个「撤销」，选它原样放回。 */
+    external fun cleared(handle: Long, text: String): String?
+
+    /** 候选条上放着上屏名字后的电话邮箱、或清空后的「撤销」：删除键、重输键先只收起它们。 */
+    external fun hasOffer(handle: Long): Boolean
+
+    /** 九宫格方案开关；[fourteen] 是十四键（同一个方案，只换并键的码）。 */
+    external fun setNineKey(handle: Long, on: Boolean, fourteen: Boolean): String?
 
     external fun pin(handle: Long, alternative: String): String?
 
@@ -51,6 +72,12 @@ internal object Native {
     external fun setOptions(handle: Long, options: String): String?
 
     external fun punctuate(handle: Long, c: Char): String?
+
+    /** 成对符号：符号要上屏前问一次；回 `insert:<退几格>:<文本>`、`skip:<右半边>`，照常上屏回 null。 */
+    external fun pairPunctuation(handle: Long, text: String, english: Boolean): String?
+
+    /** 没在组句时的退格：刚补完一对时回这一对（两个字），否则 null。 */
+    external fun pairBackspace(handle: Long): String?
 
     /** 日语罗马音模式开关：开着时敲键、选词走 Core 的罗马音缓冲区。 */
     external fun setJapanese(handle: Long, on: Boolean): String?
@@ -90,6 +117,43 @@ internal object Native {
     /** 剪贴板操作（[request] 是 `{"op":…}` 的 JSON），回操作之后的列表 JSON（[{text, image}]）；[limit] 是最大条数。 */
     external fun clipboard(userDir: String, request: String, limit: Int): String?
 
+    /** 没起名时的默认设备名。 */
+    external fun clipboardSyncDefaultName(userDir: String, chinese: Boolean): String?
+
+    /** 开始局域网同步（已开着就重开），成功回真。 */
+    external fun clipboardSyncStart(userDir: String, name: String, model: String, limit: Int): Boolean
+
+    external fun clipboardSyncStop()
+
+    /** 设备 id 和监听端口（JSON），注册 NSD 用。 */
+    external fun clipboardSyncInfo(): String?
+
+    external fun clipboardSyncFound(deviceId: String, name: String, model: String, address: String)
+
+    external fun clipboardSyncGone(deviceId: String)
+
+    /** 本机剪贴板内容变了，推给在线的设备。 */
+    external fun clipboardSyncChanged()
+
+    /** 等下一个同步事件（JSON），超时回 null。 */
+    external fun clipboardSyncPoll(timeoutMillis: Int): String?
+
+    /** 已配对和附近的设备（JSON）。 */
+    external fun clipboardSyncDevices(): String?
+
+    /** 设备页开了或关了。 */
+    external fun clipboardSyncWatch(watching: Boolean)
+
+    /** 显示配对码：生成一个新码。 */
+    external fun clipboardSyncBeginPairing(): String?
+
+    external fun clipboardSyncCancelPairing()
+
+    /** 输入配对码去连对方，结果走事件；地址写错回假。 */
+    external fun clipboardSyncJoin(address: String, code: String): Boolean
+
+    external fun clipboardSyncUnpair(deviceId: String)
+
     /** 记一张复制的图片，回操作之后的列表 JSON。 */
     external fun clipboardAddImage(userDir: String, bytes: ByteArray, extension: String, limit: Int): String?
 
@@ -123,6 +187,9 @@ internal object Native {
     /** 快捷翻译发一条；没接云端或文字为空返回 false。 */
     external fun translate(handle: Long, text: String): Boolean
 
+    /** 快捷翻译按指定双向语言对（[source] ⇄ [target]）发一条；语种无效、两端相同、没接云端或文字为空返回 false。 */
+    external fun translateBetween(handle: Long, text: String, source: String, target: String): Boolean
+
     /** 译文：null 是还没到，空串是模型没给出内容。 */
     external fun pollTranslation(handle: Long): String?
 
@@ -133,6 +200,12 @@ internal object Native {
 
     /** 私密输入：应用声明不要学习的输入框里不学习、不记统计与生词、不发云端。 */
     external fun setPrivate(handle: Long, private: Boolean)
+
+    /**
+     * 通讯录（`[{"name":…,"details":[…]}]`，空数组即关掉）：名字并进候选，[details] 是上屏名字后给不给电话、邮箱。
+     * 返回收进来的名字数，出错 -1。
+     */
+    external fun setContacts(handle: Long, contacts: String, details: Boolean): Int
 
     /** 测试连接，阻塞到有结果（请求自带超时），只能在后台线程调；回 `{ok, message}`。 */
     external fun cloudTest(settings: String): String?
@@ -178,6 +251,15 @@ internal object Native {
 
     /** 词库页：按 [request]（`{import}` 或 `{remove}` 的 JSON，都不带只列）先导入或删除再列，回领域词库、导入的词库与一句结果；出错返回 null。 */
     external fun dictionaries(dataDir: String, userDir: String, request: String): String?
+
+    /**
+     * 词库页「可下载的」两组：按 [request]（`{fetch}`、`{download}`、`{cancel}`、`{remove}` 的 JSON，都不带只报进度）
+     * 取清单、开始或取消下载、删掉装好的，回清单、每本的状态与刚装好的；出错返回 null。下载在后台线程，这里马上返回。
+     */
+    external fun downloads(userDir: String, request: String): String?
+
+    /** 学习语言 [language]（代码，如 `ja`）有没有释义表（随包的或下载的）；首页据此提示去下载。 */
+    external fun hasGlossary(dataDir: String, userDir: String, language: String): Boolean
 
     /** 识别出的一段文字上屏（Core 转繁体、记历史与统计），回一帧。 */
     external fun commitVoice(handle: Long, text: String): String?

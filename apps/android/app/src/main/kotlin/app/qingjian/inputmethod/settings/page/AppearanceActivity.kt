@@ -11,6 +11,7 @@ import app.qingjian.inputmethod.R
 import app.qingjian.inputmethod.core.store.ThemeChoice
 import app.qingjian.inputmethod.core.store.Themes
 import app.qingjian.inputmethod.settings.Settings
+import app.qingjian.inputmethod.settings.widget.SettingsWidgets
 import app.qingjian.inputmethod.settings.widget.ThemePreview
 import app.qingjian.inputmethod.theme.Appearance
 import app.qingjian.inputmethod.theme.Palette
@@ -27,28 +28,25 @@ class AppearanceActivity : PageActivity() {
         val settings = Settings.load(this)
         val dark = settings.appearance.dark(this)
         return listOf(
-            spaced(preview(settings, dark), 8),
-            ui.sectionTitle(R.string.section_appearance),
-            ui.card(
-                *Appearance.entries.map { appearance ->
-                    ui.choice(appearance.label, appearance == settings.appearance) {
-                        prefs.edit().putString(Settings.KEY_APPEARANCE, appearance.key).apply()
-                        rebuild()
-                    }
-                }.toTypedArray(),
-                ui.note(R.string.appearance_note),
+            spaced(preview(settings, dark)),
+            ui.group(
+                null,
+                ui.segmentedRow(R.string.section_appearance, Appearance.entries.map { getString(it.label) }, settings.appearance.ordinal) {
+                    prefs.edit().putString(Settings.KEY_APPEARANCE, Appearance.entries[it].key).apply()
+                    Appearance.entries[it].applyToApp(this)
+                    rebuild()
+                },
+                footer = R.string.appearance_note,
             ),
             ui.sectionTitle(R.string.section_theme),
-            themeGrid(settings, dark),
-            ui.sectionTitle(R.string.section_text_size),
-            ui.card(
-                *TextSize.entries.map { size ->
-                    ui.choice(size.label, size == settings.textSize) {
-                        prefs.edit().putString(Settings.KEY_TEXT_SIZE, size.key).apply()
-                        rebuild()
-                    }
-                }.toTypedArray(),
-                ui.note(R.string.text_size_note),
+            spaced(themeGrid(settings, dark)),
+            ui.group(
+                null,
+                ui.segmentedRow(R.string.section_text_size, TextSize.entries.map { getString(it.label) }, settings.textSize.ordinal) {
+                    prefs.edit().putString(Settings.KEY_TEXT_SIZE, TextSize.entries[it].key).apply()
+                    rebuild()
+                },
+                footer = R.string.text_size_note,
             ),
         )
     }
@@ -57,7 +55,7 @@ class AppearanceActivity : PageActivity() {
     private fun preview(settings: Settings, dark: Boolean): View {
         val density = resources.displayMetrics.density
         val strip = Themes.preview(settings.theme, dark, density, settings.textSize.scale)
-        return framed(ThemePreview(this, strip, Palette.of(settings.theme, dark), aspect = 0.42f, keyRadiusDp = 6f), selected = false)
+        return framed(ThemePreview(this, strip, Palette.of(settings.theme, dark), aspect = 0.42f, keyRadiusDp = 6f), selected = false, radiusDp = SettingsWidgets.CARD_RADIUS)
     }
 
     /** 主题卡片两列排：缩小的预览加名字，选中的描品牌色边。 */
@@ -98,8 +96,8 @@ class AppearanceActivity : PageActivity() {
     }
 
     /** 圆角裁好的预览；选中时外面一圈品牌色。 */
-    private fun framed(preview: View, selected: Boolean): View {
-        val radius = 12f * resources.displayMetrics.density
+    private fun framed(preview: View, selected: Boolean, radiusDp: Float = 14f): View {
+        val radius = radiusDp * resources.displayMetrics.density
         val border = if (selected) ui.dp(2) else maxOf(1, ui.dp(1) / 2)
         return FrameLayout(this).apply {
             background = GradientDrawable().apply {

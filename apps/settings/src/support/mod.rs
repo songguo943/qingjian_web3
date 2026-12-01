@@ -16,6 +16,8 @@ pub enum Feature {
     AuxCode,
     /// 形码，以及用户目录 `schemes/` 里的形码与双拼方案。
     Schemes,
+    /// 五笔连续上屏的自动组词开关与最大词长。
+    AutoPhrase,
     /// 中英文切换键。
     SwitchKeys,
     /// 切换键里的单击 Ctrl 与 Ctrl + Alt + Space：macOS 只认单击 Shift。
@@ -28,10 +30,19 @@ pub enum Feature {
     EnglishPunctuation,
     AutoSpace,
     StatusBar,
+    /// macOS 菜单栏的「中 / 英」状态项。
+    MenubarIndicator,
     /// 横排时 ↑ / ↓ 展开成多行。
     HorizontalGrid,
+    /// 横排时翻页键也展开成多行。
+    GridPageKeys,
+    /// 组句时上屏候选与上屏字母的键可以换。
+    CommitKeys,
+    /// macOS 回车优先上屏译词。
+    EnterTranslation,
     ExtraPageKeys,
     HighlightKeys,
+    ExtraCandidateNavigation,
     TogglePunctuation,
     /// 简体与上次用的繁体之间切换输出字形。
     ToggleTraditional,
@@ -46,17 +57,44 @@ pub enum Feature {
     KeyHint,
     /// 拼音行按高亮候选显示带调拼音。
     ShowTones,
-    /// 「实验功能」页：下载、启用知意与含章·知微。
+    /// 长候选里与首选不一样的字用主题差异色标出。
+    CandidateDiffHighlight,
+    /// 「实验功能」页：下载、启用知意与含章·通变。
     ExperimentalModels,
+    /// 「实验功能」页的青简剪贴板。
+    Clipboard,
     /// 中文组句中的小键盘数字：选候选还是进组句。
     NumpadDigit,
+    /// 双拼候选窗口的拼音行显示敲的键。
+    ShuangpinRawWindow,
+
+    /// 没在打字时打开符号面板翻译组的快捷键。
+    TranslatePanel,
+
+    /// 组句时切换单字模式的快捷键（#848）。
+    SingleChars,
+    /// 组句时按词跳的快捷键。
+    NextWord,
+    /// 组句时按 `Ctrl + 字母`（macOS 为 `⌃ + 字母`）跳到对应首字母的音节前。
+    SyllableJump,
+    /// 候选字字重。
+    CandidateFontWeight,
+    /// 成对符号（中文与英文两个开关）。
+    PairPunctuation,
+    /// 竖排窗口在光标上方时倒着排。
+    VerticalReverseAbove,
+    /// 组句时朗读当前高亮候选的快捷键（Windows 用系统语音）。
+    Pronounce,
+    /// 组句时取高亮候选第一个 / 最后一个字的快捷键。
+    PickChar,
 }
 
 impl Feature {
     #[cfg(test)]
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 41] = [
         Self::AuxCode,
         Self::Schemes,
+        Self::AutoPhrase,
         Self::SwitchKeys,
         Self::SwitchKeyCombos,
         Self::SystemCtrlSpace,
@@ -65,9 +103,14 @@ impl Feature {
         Self::EnglishPunctuation,
         Self::AutoSpace,
         Self::StatusBar,
+        Self::MenubarIndicator,
         Self::HorizontalGrid,
+        Self::GridPageKeys,
+        Self::CommitKeys,
+        Self::EnterTranslation,
         Self::ExtraPageKeys,
         Self::HighlightKeys,
+        Self::ExtraCandidateNavigation,
         Self::TogglePunctuation,
         Self::ToggleTraditional,
         Self::SystemTextReplacements,
@@ -76,8 +119,20 @@ impl Feature {
         Self::VocabularyTranslation,
         Self::KeyHint,
         Self::ShowTones,
+        Self::CandidateDiffHighlight,
         Self::ExperimentalModels,
+        Self::Clipboard,
         Self::NumpadDigit,
+        Self::ShuangpinRawWindow,
+        Self::TranslatePanel,
+        Self::SingleChars,
+        Self::NextWord,
+        Self::SyllableJump,
+        Self::CandidateFontWeight,
+        Self::PairPunctuation,
+        Self::VerticalReverseAbove,
+        Self::Pronounce,
+        Self::PickChar,
     ];
 
     /// 当前平台显示这一项。
@@ -99,7 +154,8 @@ impl Feature {
         use Status::{NotApplicable as No, Planned as Todo, Supported as Yes};
         match self {
             Self::AuxCode => [Yes, Yes, Todo],
-            Self::Schemes => [Yes, Yes, Todo],
+            Self::Schemes => [Yes, Yes, Yes],
+            Self::AutoPhrase => [Yes, Yes, Yes],
             Self::SwitchKeys => [Yes, Yes, Yes],
             // macOS 只做了单击 Shift，Caps Lock 仍是系统那一套
             Self::SwitchKeyCombos => [No, Yes, Yes],
@@ -112,9 +168,16 @@ impl Feature {
             Self::AutoSpace => [Yes, Yes, Todo],
             // macOS 看菜单栏图标，Linux 看 Fcitx5 的托盘
             Self::StatusBar => [No, Yes, No],
+            // 只有 macOS 自己放了一个菜单栏状态项
+            Self::MenubarIndicator => [Yes, No, No],
             Self::HorizontalGrid => [Yes, Yes, Todo],
+            Self::GridPageKeys => [Yes, Yes, Todo],
+            // macOS 的空格走 insertText、回车走 insertNewline:，要另接
+            Self::CommitKeys => [Todo, Yes, Yes],
+            Self::EnterTranslation => [Yes, Todo, Todo],
             Self::ExtraPageKeys => [Yes, Yes, Todo],
             Self::HighlightKeys => [Yes, Yes, Todo],
+            Self::ExtraCandidateNavigation => [Yes, Todo, Todo],
             Self::TogglePunctuation => [Yes, Yes, Todo],
             Self::ToggleTraditional => [Todo, Yes, Todo],
             // 系统的文本替换只有 macOS 有
@@ -122,12 +185,29 @@ impl Feature {
             Self::ApiUsage => [Yes, Yes, Yes],
             Self::CloudRequestControls => [Yes, Yes, Yes],
             Self::VocabularyTranslation => [Yes, Yes, Yes],
+            // 符号面板只有 macOS 与 Windows 有
+            Self::TranslatePanel => [Yes, Yes, No],
             Self::KeyHint => [Yes, Yes, Todo],
             // Fcitx 面板与应用里的行内拼音共用一串，还没分开
             Self::ShowTones => [Yes, Yes, Todo],
+            // Linux 用 Fcitx 自己的候选面板
+            Self::CandidateDiffHighlight => [Yes, Yes, No],
             // Windows、Linux 的服务进程还没接知意；没有 GPU 时 CPU 上打分要发烫，先只开 macOS（Metal）
             Self::ExperimentalModels => [Yes, Yes, Todo],
+            Self::Clipboard => [Yes, Yes, Todo],
+            // 朗读接的是 Windows 的 SAPI
+            Self::Pronounce => [Todo, Yes, Todo],
             Self::NumpadDigit => [Todo, Yes, Todo],
+            // Fcitx 面板与应用里的行内拼音共用一串，还没分开
+            Self::ShuangpinRawWindow => [Yes, Yes, Todo],
+            Self::SingleChars => [Todo, Yes, Todo],
+            Self::NextWord => [Yes, Yes, Todo],
+            Self::SyllableJump => [Yes, Yes, Todo],
+            Self::PickChar => [Todo, Yes, Todo],
+            // Linux 用 Fcitx 自己的候选面板
+            Self::CandidateFontWeight => [Todo, Yes, No],
+            Self::VerticalReverseAbove => [Todo, Yes, No],
+            Self::PairPunctuation => [Todo, Yes, Todo],
         }
     }
 
@@ -137,6 +217,7 @@ impl Feature {
         match self {
             Self::AuxCode => "辅码",
             Self::Schemes => "形码与自定义方案",
+            Self::AutoPhrase => "五笔自动组词",
             Self::SwitchKeys => "中英文切换键",
             Self::SwitchKeyCombos => "单击 Ctrl 与 Ctrl + Alt + Space 切换",
             Self::SystemCtrlSpace => "系统的 Ctrl + Space",
@@ -145,9 +226,14 @@ impl Feature {
             Self::EnglishPunctuation => "英文标点全半角",
             Self::AutoSpace => "中文与英文、数字之间自动加空格",
             Self::StatusBar => "悬浮状态条",
+            Self::MenubarIndicator => "菜单栏中 / 英状态项",
             Self::HorizontalGrid => "横排时 ↑ / ↓ 展开成多行",
+            Self::GridPageKeys => "横排时翻页键展开成多行",
+            Self::CommitKeys => "上屏键自定义",
+            Self::EnterTranslation => "回车优先上屏译词",
             Self::ExtraPageKeys => "额外翻页键",
             Self::HighlightKeys => "高亮移动键",
+            Self::ExtraCandidateNavigation => "Emacs 风格候选键",
             Self::TogglePunctuation => "Ctrl + . 切换全半角标点",
             Self::ToggleTraditional => "Ctrl + Shift + F 切换简繁输出",
             Self::SystemTextReplacements => "也用系统的文本替换",
@@ -156,8 +242,20 @@ impl Feature {
             Self::VocabularyTranslation => "生词本整句翻译",
             Self::KeyHint => "双拼键位提示",
             Self::ShowTones => "拼音行显示声调",
-            Self::ExperimentalModels => "实验功能（知意、含章·知微）",
+            Self::CandidateDiffHighlight => "候选差异字高亮",
+            Self::ExperimentalModels => "实验功能（知意、含章·通变）",
+            Self::Clipboard => "青简剪贴板",
             Self::NumpadDigit => "小键盘数字",
+            Self::ShuangpinRawWindow => "双拼候选窗显示按键",
+            Self::TranslatePanel => "打开符号面板的翻译组",
+            Self::SingleChars => "组句时切换单字模式",
+            Self::NextWord => "组句时按词跳",
+            Self::SyllableJump => "按音节首字母跳光标",
+            Self::CandidateFontWeight => "候选字粗细",
+            Self::VerticalReverseAbove => "竖排在光标上方时倒着排",
+            Self::PairPunctuation => "成对符号自动补全",
+            Self::Pronounce => "发音（朗读高亮的候选）",
+            Self::PickChar => "以词定字快捷键",
         }
     }
 
@@ -166,37 +264,72 @@ impl Feature {
     pub fn rows(self) -> &'static [(PageId, &'static str)] {
         match self {
             Self::AuxCode => &[
-                (PageId::Input, "启用"),
-                (PageId::Input, "触发键"),
-                (PageId::Input, "导入码表"),
+                (PageId::Input, "input.aux_enabled"),
+                (PageId::Input, "shortcut.aux_code_key"),
+                (PageId::Input, "input.import_code_table"),
             ],
-            Self::Schemes => &[(PageId::Input, "形码")],
-            Self::SwitchKeys => &[(PageId::Language, "切换键")],
-            Self::DefaultEnglish => &[(PageId::Language, "默认英文模式")],
-            Self::RememberModePerApp => &[(PageId::Language, "按应用记住中英模式")],
-            Self::AutoSpace => &[(PageId::Language, "中文与英文、数字之间自动加空格")],
-            Self::ExtraPageKeys => &[(PageId::Shortcuts, "额外翻页键")],
-            Self::HighlightKeys => &[(PageId::Shortcuts, "高亮移动键")],
-            Self::TogglePunctuation => &[(PageId::Shortcuts, "Ctrl + . 切换全半角标点")],
-            Self::ToggleTraditional => &[(PageId::Shortcuts, "Ctrl + Shift + F 切换简繁输出")],
-            Self::SystemTextReplacements => &[(PageId::Phrases, "也用系统的文本替换")],
+            Self::Schemes => &[(PageId::Input, "input.code")],
+            Self::AutoPhrase => &[
+                (PageId::Input, "input.auto_phrase"),
+                (PageId::Input, "input.auto_phrase_length"),
+            ],
+            Self::SwitchKeys => &[(PageId::Language, "language.switch_keys")],
+            Self::DefaultEnglish => &[(PageId::Language, "language.default_english")],
+            Self::RememberModePerApp => &[(PageId::Language, "language.remember_per_app")],
+            Self::AutoSpace => &[(PageId::Language, "language.auto_space")],
+            Self::MenubarIndicator => &[(PageId::Language, "language.menubar_indicator")],
+            Self::ExtraPageKeys => &[(PageId::Shortcuts, "shortcuts.extra_page_keys")],
+            Self::EnterTranslation => &[(PageId::Shortcuts, "shortcuts.enter_translation")],
+            Self::CommitKeys => &[
+                (PageId::Shortcuts, "shortcut.commit_candidate"),
+                (PageId::Shortcuts, "shortcut.commit_raw"),
+            ],
+            Self::HighlightKeys => &[(PageId::Shortcuts, "shortcuts.highlight_keys")],
+            Self::ExtraCandidateNavigation => {
+                &[(PageId::Shortcuts, "shortcuts.extra_candidate_navigation")]
+            }
+            Self::TogglePunctuation => &[(PageId::Shortcuts, "shortcuts.punctuation_width")],
+            Self::ToggleTraditional => &[(PageId::Shortcuts, "shortcuts.traditional")],
+            Self::SystemTextReplacements => &[(PageId::Phrases, "phrases.system_replacements")],
             Self::CloudRequestControls => &[
-                (PageId::Cloud, "自动联想"),
-                (PageId::Cloud, "停键等待"),
-                (PageId::Cloud, "最短请求间隔"),
-                (PageId::Shortcuts, "按需 AI 联想"),
+                (PageId::Cloud, "cloud.auto"),
+                (PageId::Cloud, "cloud.debounce"),
+                (PageId::Cloud, "cloud.min_interval"),
+                (PageId::Shortcuts, "shortcut.predict"),
             ],
-            Self::VocabularyTranslation => &[(PageId::Cloud, "生词本整句翻译")],
-            Self::KeyHint => &[(PageId::Input, "键位提示")],
-            Self::ShowTones => &[(PageId::Candidates, "拼音行显示声调")],
-            Self::NumpadDigit => &[(PageId::Candidates, "小键盘数字")],
+            Self::VocabularyTranslation => &[(PageId::Cloud, "cloud.vocabulary_translation")],
+            Self::TranslatePanel => &[(PageId::Shortcuts, "shortcut.translate_panel")],
+            Self::Pronounce => &[(PageId::Shortcuts, "shortcut.pronounce")],
+            Self::PickChar => &[(PageId::Shortcuts, "shortcut.pick_char")],
+            Self::KeyHint => &[(PageId::Input, "input.key_hint")],
+            Self::ShowTones => &[(PageId::Candidates, "candidates.show_tones")],
+            Self::CandidateDiffHighlight => &[(PageId::Appearance, "appearance.diff_highlight")],
+            Self::NumpadDigit => &[(PageId::Candidates, "candidates.numpad_digit")],
+            Self::ShuangpinRawWindow => &[(PageId::Input, "input.raw_window")],
+            Self::SingleChars => &[
+                (PageId::Shortcuts, "shortcuts.single_chars"),
+                (PageId::Shortcuts, "shortcut.single_chars"),
+            ],
+            Self::NextWord => &[
+                (PageId::Shortcuts, "shortcuts.next_word"),
+                (PageId::Shortcuts, "shortcut.next_word"),
+            ],
+            Self::SyllableJump => &[(PageId::Shortcuts, "shortcuts.syllable_jump")],
+            Self::CandidateFontWeight => &[(PageId::Appearance, "appearance.candidate_weight")],
+            Self::VerticalReverseAbove => &[(PageId::Appearance, "appearance.reverse_above")],
+            Self::PairPunctuation => &[
+                (PageId::Language, "language.pair_punctuation"),
+                (PageId::Language, "language.english_pair_punctuation"),
+            ],
             Self::SwitchKeyCombos
             | Self::SystemCtrlSpace
             | Self::EnglishPunctuation
             | Self::StatusBar
             | Self::HorizontalGrid
+            | Self::GridPageKeys
             | Self::ApiUsage
-            | Self::ExperimentalModels => &[],
+            | Self::ExperimentalModels
+            | Self::Clipboard => &[],
         }
     }
 }
@@ -212,6 +345,27 @@ pub fn elsewhere(page: PageId, row: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Feature, Platform, Status};
+
+    #[test]
+    fn auto_phrase_support_follows_shape_schemes() {
+        assert_eq!(
+            Feature::AutoPhrase.status(Platform::Linux),
+            Status::Supported
+        );
+        for platform in Platform::ALL {
+            assert_eq!(
+                Feature::AutoPhrase.status(platform),
+                Feature::Schemes.status(platform)
+            );
+        }
+    }
+
+    #[test]
+    fn linux_supports_schemes_without_enabling_aux_codes_or_key_hints() {
+        assert_eq!(Feature::Schemes.status(Platform::Linux), Status::Supported);
+        assert_eq!(Feature::AuxCode.status(Platform::Linux), Status::Planned);
+        assert_eq!(Feature::KeyHint.status(Platform::Linux), Status::Planned);
+    }
 
     /// `docs/plan/todo.md` 里「设置项的平台缺口」下的条目与表里的「待实现」一一对应。
     #[test]

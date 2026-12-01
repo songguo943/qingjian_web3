@@ -1,6 +1,11 @@
 //! 词级查找：每个位置展开成多种写法，再按这些写法查主词库与用户词。
 
-use super::*;
+use qingjian_dictionary::Match;
+
+use crate::correction::typo;
+use crate::engine::Learner;
+use crate::fuzzy::Expanded;
+use crate::{Engine, Segmentation, correction, sentence};
 
 impl Engine {
     /// 每个位置的写法：敲的原样、模糊音，再加音节级敲错变体（`correction::typo`）当带代价的边，
@@ -12,7 +17,7 @@ impl Engine {
         typos: bool,
     ) -> Expanded {
         let mut expanded = self.fuzzy.expand(patterns);
-        if !typos {
+        if !typos || !self.spelling_correction {
             return expanded;
         }
         let letters: usize = patterns.iter().map(|p| p.text.len()).sum();
@@ -100,5 +105,19 @@ impl Engine {
             hits.extend(dictionary.lookup_exact_alt(positions));
         }
         hits
+    }
+
+    /// 同 [`Self::lookup_exact_all`]，同时返回任意词库里是否还有以这串位置为前缀的更长词。
+    pub(in crate::engine) fn lookup_exact_all_step(
+        &self,
+        positions: &[Vec<qingjian_dictionary::SyllablePattern<'_>>],
+    ) -> (Vec<Match<'_>>, bool) {
+        let (mut hits, mut has_longer) = self.dictionary.lookup_exact_alt_step(positions);
+        for dictionary in self.all_dictionaries().into_iter().skip(1) {
+            let (more, longer) = dictionary.lookup_exact_alt_step(positions);
+            has_longer |= longer;
+            hits.extend(more);
+        }
+        (hits, has_longer)
     }
 }

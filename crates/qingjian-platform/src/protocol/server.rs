@@ -2,9 +2,9 @@ use serde::{Deserialize, Serialize};
 
 use super::frame::Frame;
 use super::indicator::IndicatorState;
-use super::key::KeyOutcome;
+use super::key::{CaretEdit, KeyOutcome};
 use super::session::SessionId;
-use crate::config::{KeyCombo, SwitchKeys};
+use crate::config::{KeyCombo, SwitchKeys, ThirdInputMethod};
 
 /// Server 下发给 DLL 的「按键行为」设置。
 ///
@@ -23,6 +23,10 @@ pub struct InputSettings {
 
     /// 内置英文模式总开关（`[general] english_mode`）。
     pub english_mode: bool,
+
+    /// 连按两次 Shift 切换到的第三输入法。
+    #[serde(default)]
+    pub double_shift_input: ThirdInputMethod,
 
     /// 中文模式下 Shift+字母进组句（`[general] shift_letter = "compose"`）。DLL 据此决定没在组句时
     /// 按住 Shift 敲的字母吃不吃：缺省交给应用，开着时送 Server 起一段组句（`⇧C` 接 `pan` 出「C盘」）。
@@ -46,6 +50,52 @@ pub struct InputSettings {
     /// 组句中的按需 AI 快捷键；旧 Server 没有这项。
     #[serde(default)]
     pub predict: Option<KeyCombo>,
+
+    /// 朗读当前高亮候选的快捷键（`[shortcut] pronounce`，缺省不绑定）。
+    /// DLL 只在组句时转发；带 Alt 的组合另走 TSF 保留键。旧 Server 不带时按关处理。
+    #[serde(default)]
+    pub pronounce: Option<KeyCombo>,
+
+    /// 英文候选旁显示音标（`[general] show_english_pronunciation`）。
+    ///
+    /// 音标本身由 Core 填进 `Candidate::reading`，DLL 只是按这个开关决定画不画：
+    /// `reading` 是共用的字段（问字模式的带调拼音也走它），DLL 不区分来源，所以要靠开关告诉它
+    /// 「这次的 reading 是不是英文音标、该不该用淡色」。旧 Server 不带时按关处理。
+    #[serde(default)]
+    pub show_english_pronunciation: bool,
+
+    /// 组句中切换单字模式的快捷键（`[shortcut] single_chars`）；旧 Server 没有这项，DLL 就不吃它。
+    #[serde(default)]
+    pub single_chars: Option<KeyCombo>,
+    /// 组句中按词跳的快捷键（`[shortcut] next_word`）；旧 Server 没有这项，DLL 就不吃它。
+    #[serde(default)]
+    pub next_word: Option<KeyCombo>,
+
+    /// 组句中按音节首字母跳光标（`[shortcut] syllable_jump`）；旧 Server 没有这项，DLL 就不吃它。
+    #[serde(default)]
+    pub syllable_jump: bool,
+
+    /// 候选字号（点，`[general] candidate_font_size`）；0 为用主题的。TSF 进程内候选窗
+    /// （系统界面宿主里那扇）按它建字体，否则那里只能看到主题缺省字号。
+    #[serde(default)]
+    pub candidate_font_size: crate::config::FontSize,
+
+    /// 译文字号（点，`[general] annotation_font_size`）；0 为用主题的。
+    #[serde(default)]
+    pub annotation_font_size: crate::config::FontSize,
+
+    /// 候选字字重（`[general] candidate_font_weight`，100–900）；`None` 用主题的。
+    #[serde(default)]
+    pub candidate_weight: Option<u16>,
+
+    /// 竖排窗口在光标上方时倒着排（`[general] vertical_reverse_above`）。
+    #[serde(default)]
+    pub reverse_above: bool,
+
+    /// 是否允许 DLL 写排查日志（`[general] log_level = "debug"` 时开启，缺省关）。
+    /// 缺省关着时不落盘 `tsf.<日期>.log`，需要排查时切到调试级别热生效。
+    #[serde(default)]
+    pub tsf_log: bool,
 }
 
 fn english_candidates_default() -> bool {
@@ -58,11 +108,22 @@ impl Default for InputSettings {
             toggle_punctuation: None,
             switch_mode: SwitchKeys::default(),
             english_mode: true,
+            double_shift_input: ThirdInputMethod::Off,
             shift_letter_compose: false,
             restore_mode: false,
             toggle_traditional: None,
             english_candidates: true,
             predict: None,
+            pronounce: None,
+            show_english_pronunciation: false,
+            single_chars: None,
+            next_word: None,
+            syllable_jump: false,
+            candidate_font_size: crate::config::FontSize::default(),
+            annotation_font_size: crate::config::FontSize::default(),
+            candidate_weight: None,
+            reverse_above: false,
+            tsf_log: false,
         }
     }
 }
@@ -76,6 +137,9 @@ mod tests {
     fn old_server_settings_disable_the_new_preserved_shortcut() {
         let input = InputSettings {
             predict: Some(KeyCombo::PREDICT_DEFAULT),
+            single_chars: Some(KeyCombo::SINGLE_CHARS_DEFAULT),
+            next_word: Some(KeyCombo::NEXT_WORD_DEFAULT),
+            syllable_jump: true,
             ..InputSettings::default()
         };
         let mut wire = serde_json::to_value(input).unwrap();
@@ -84,8 +148,14 @@ mod tests {
             input
         );
         wire.as_object_mut().unwrap().remove("predict");
+        wire.as_object_mut().unwrap().remove("single_chars");
+        wire.as_object_mut().unwrap().remove("next_word");
+        wire.as_object_mut().unwrap().remove("syllable_jump");
         let old = serde_json::from_value::<InputSettings>(wire).unwrap();
         assert_eq!(old.predict, None);
+        assert_eq!(old.single_chars, None);
+        assert_eq!(old.next_word, None);
+        assert!(!old.syllable_jump);
         assert_eq!(old.switch_mode, input.switch_mode);
         assert_eq!(old.english_mode, input.english_mode);
     }
@@ -96,9 +166,11 @@ mod tests {
             serde_json::from_str(r#"{"switch_mode":"shift","english_mode":true}"#).unwrap();
         assert!(old.toggle_traditional.is_none());
         assert!(old.english_candidates);
+        assert!(!old.tsf_log);
         let new = InputSettings {
             toggle_traditional: Some(KeyCombo::TRADITIONAL_DEFAULT),
             english_candidates: false,
+            tsf_log: true,
             ..old
         };
         assert_eq!(
@@ -142,6 +214,10 @@ pub enum ServerMessage {
         /// Linux 插件拿它弹「中」/「英」提示气泡，其余平台忽略。
         #[serde(default)]
         english: Option<bool>,
+
+        /// 成对符号要对文档做的事（#928）；老 DLL 读不到时只是多插一个右半边、光标停在后面。
+        #[serde(default)]
+        caret: Option<CaretEdit>,
     },
 
     /// 对一次 [`super::ClientMessage::Commit`] 的答复：缓冲区里原样上屏的文本（拼音字母 / 英文模式下敲的字母）；
@@ -176,6 +252,10 @@ pub enum ServerMessage {
         /// 全局模式：`Some(true)` 英文、`Some(false)` 中文，DLL 与自己不同就跟上；`None` 不动（老 Server 没有待切换时）。
         english: Option<bool>,
 
+        /// 全局第三输入法状态；旧 Server 不带时为 `None`，DLL 保留本地状态。
+        #[serde(default)]
+        vietnamese: Option<bool>,
+
         /// 按键行为设置；老 DLL 不认识这个字段，读到时忽略（serde 默认忽略多余字段）。
         #[serde(default)]
         input: InputSettings,
@@ -195,4 +275,18 @@ pub enum ServerMessage {
         /// 请求标识，回时带上。
         request: u64,
     },
+}
+
+impl ServerMessage {
+    /// 回包所属的会话号；每种回包都带。
+    pub fn session_mut(&mut self) -> &mut SessionId {
+        match self {
+            Self::SessionOpened { session, .. }
+            | Self::KeyResult { session, .. }
+            | Self::Committed { session, .. }
+            | Self::Update { session, .. }
+            | Self::ModeSync { session, .. }
+            | Self::RequestSelection { session, .. } => session,
+        }
+    }
 }

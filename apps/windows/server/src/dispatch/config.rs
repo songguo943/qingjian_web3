@@ -1,8 +1,9 @@
 use qingjian_core::TraditionalVariant;
 use qingjian_platform::protocol::KeyModifiers;
 use qingjian_platform::{
-    Appearance, AppsConfig, CandidateRenderer, Config, FontSize, HighlightKeys, KeyCombo,
-    KeyHintMode, LayoutMode, NumpadDigit, PageKeys, PreeditMode, Scheme, SwitchKeys,
+    Appearance, AppsConfig, CandidateRenderer, CommitKeys, Config, FontSize, HighlightKeys,
+    KeyCombo, KeyHintMode, LayoutMode, LogLevel, NumpadDigit, PAGE_KEY_OPTIONS, PageKeys,
+    PreeditMode, Scheme, ShortcutConfig, SwitchKeys, ThirdInputMethod,
 };
 
 use super::RenderSettings;
@@ -19,9 +20,6 @@ pub struct RouterConfig {
     /// 是否请求云端候选词和整句补全（`[predict] enabled`）。
     pub cloud_enabled: bool,
 
-    /// 本地整句候选是否异步请求译文（`[predict] sentence_translation`）。
-    pub sentence_translation: bool,
-
     /// 中文模式下 Shift+字母收进组句缓冲区（`[general] shift_letter = "compose"`）。
     /// 关着（缺省）时壳把大写字母交给应用，与以前一致。
     pub shift_letter_compose: bool,
@@ -34,6 +32,9 @@ pub struct RouterConfig {
 
     /// 横排时上 / 下键把单行展开成多行矩阵（`[general] horizontal_grid`）。
     pub horizontal_grid: bool,
+
+    /// 横排时翻页键也把单行展开成矩阵（`[general] grid_page_keys`）。
+    pub grid_page_keys: bool,
 
     /// 候选窗口外观（`[general] appearance`，兼容旧写法见 [`qingjian_platform::GeneralConfig::appearance`]）。
     pub appearance: Appearance,
@@ -50,8 +51,14 @@ pub struct RouterConfig {
     /// 候选字、译文字号（`[general] candidate_font_size` / `annotation_font_size`）。
     pub font_sizes: (FontSize, FontSize),
 
+    /// 候选字字重（`[general] candidate_font_weight`）；只对青简渲染器生效。
+    pub candidate_weight: Option<u16>,
+
     /// 过渡动画（`[general] animations`）。
     pub animations: bool,
+
+    /// 竖排窗口在光标上方时倒着排（`[general] vertical_reverse_above`）。
+    pub reverse_above: bool,
 
     /// 用户主题目录的戳，热加载轮询时更新；不来自配置文件，重读配置时沿用。
     pub themes_stamp: u64,
@@ -81,6 +88,9 @@ pub struct RouterConfig {
     /// 中英切换键（`[shortcut] switch_mode`）：由 Server 经协议下发给 DLL，由它认键。
     pub switch_mode: SwitchKeys,
 
+    /// 双击 Shift 切换到的第三输入法。
+    pub double_shift_input: ThirdInputMethod,
+
     /// 候选高亮由哪对方向键移动（`[shortcut] highlight_keys`）。
     pub highlight_keys: HighlightKeys,
 
@@ -92,6 +102,12 @@ pub struct RouterConfig {
 
     /// 英文模式的那一份（`[general] english_full_width_punctuation`）。
     pub english_full_width: bool,
+
+    /// 中文与日文模式的成对符号自动补全（`[general] pair_punctuation`）。
+    pub pair_punctuation: bool,
+
+    /// 英文模式的成对符号自动补全（`[general] english_pair_punctuation`）。
+    pub english_pair_punctuation: bool,
 
     /// 组句中可转全角的标点先把高亮候选上屏再补标点（`[general] punct_commits`）；
     /// 关掉恢复老行为：标点进英文直输段。缺省开。
@@ -109,11 +125,33 @@ pub struct RouterConfig {
     /// 「翻译选中文字」快捷键（`[shortcut] translate_selection`）。
     pub translate_selection: KeyCombo,
 
+    /// 没在组句时打开符号面板翻译组的快捷键（`[shortcut] translate_panel`）。
+    pub translate_panel: KeyCombo,
+
     /// 组句中按需调用 AI 的快捷键（`[shortcut] predict`）。
     pub predict: KeyCombo,
 
+    /// 朗读当前高亮候选的快捷键（`[shortcut] pronounce`），空串表示关闭。
+    pub pronounce: Option<KeyCombo>,
+
+    /// 组句时上屏高亮候选与原样上屏字母的键（`[shortcut] commit_candidate` / `commit_raw`）。
+    pub commit_keys: CommitKeys,
+
     /// 简繁切换快捷键；与选区翻译相同时不登记，保留翻译行为。
     pub toggle_traditional: Option<KeyCombo>,
+
+    /// 组句中切换单字模式的快捷键（`[shortcut] single_chars`）；与别的组合键撞了时不用（见本文件的 `single_chars_key`）。
+    pub single_chars: Option<KeyCombo>,
+
+    /// 组句中按词跳的快捷键（`[shortcut] next_word`）；与别的组合键撞了时不用，同 `single_chars`。
+    pub next_word: Option<KeyCombo>,
+
+    /// 组句中按 `Ctrl + 字母` 跳到对应首字母音节前（`[shortcut] syllable_jump`）。
+    pub syllable_jump: bool,
+
+    /// 以词定字的快捷键（`[shortcut] pick_char`）：取高亮候选的第一个字，带 Shift 取最后一个字。
+    /// 缺省关；撞了组合键、或那个键是翻页键时不用。
+    pub pick_char: Option<KeyCombo>,
 
     /// 悬浮状态条开关（`[status_bar] enabled`）。
     pub status_enabled: bool,
@@ -142,11 +180,20 @@ pub struct RouterConfig {
     /// 译词旁是否显示词性标注（`[general] translation_pos`）。随帧下发给候选窗。
     pub translation_pos: bool,
 
+    /// 英文候选的 `reading` 是音标、用淡色画（`[general] show_english_pronunciation`）。随帧下发。
+    pub show_english_pronunciation: bool,
+
+    /// 长候选（4 字及以上）里与首选不一样的字用主题差异色标出（`[general] candidate_diff_highlight`）。
+    pub candidate_diff_highlight: bool,
+
     /// 键位提示（`[general] key_hint`）。
     pub key_hint: KeyHintMode,
 
     /// 键位提示窗口的不透明度与键盘大小，百分比（`[general] key_hint_opacity` / `key_hint_size`，已夹到范围内）。
     pub key_hint_look: (u8, u8),
+
+    /// 日志级别（`[general] log_level`）：`Debug` 时允许 TSF DLL 写排查日志，缺省 `Info` 不落盘。
+    pub log_level: LogLevel,
 }
 
 impl RouterConfig {
@@ -158,6 +205,11 @@ impl RouterConfig {
     /// 横排矩阵这套按键是否生效：开关开着（`[general] horizontal_grid`）而且排布是横排。
     pub fn grid_keys(&self) -> bool {
         self.horizontal_grid && self.layout == LayoutMode::Horizontal
+    }
+
+    /// 翻页键展开矩阵是否生效：开关开着（`[general] grid_page_keys`）而且排布是横排。
+    pub fn page_keys_expand(&self) -> bool {
+        self.grid_page_keys && self.layout == LayoutMode::Horizontal
     }
 
     /// 方向键分拼音行与候选两区（Core 的 `arrows::route`）：横排，而且高亮移动键选了 `←` / `→`。
@@ -172,7 +224,9 @@ impl RouterConfig {
             font: self.font.clone(),
             theme: self.theme.clone(),
             font_sizes: self.font_sizes,
+            candidate_weight: self.candidate_weight,
             animations: self.animations,
+            reverse_above: self.reverse_above,
             themes_stamp: self.themes_stamp,
         }
     }
@@ -184,11 +238,11 @@ impl From<&Config> for RouterConfig {
             page_size: config.general.page_size(),
             cloud_slots: config.predict.slots,
             cloud_enabled: config.predict.enabled,
-            sentence_translation: config.predict.sentence_translation,
             shift_letter_compose: config.general.shift_letter.compose(),
             numpad_digit: config.general.numpad_digit,
             layout: config.general.layout,
             horizontal_grid: config.general.horizontal_grid,
+            grid_page_keys: config.general.grid_page_keys,
             appearance: config.general.appearance(),
             renderer: config.general.renderer,
             font: config.general.font.trim().to_owned(),
@@ -197,7 +251,9 @@ impl From<&Config> for RouterConfig {
                 config.general.candidate_font_size,
                 config.general.annotation_font_size,
             ),
+            candidate_weight: config.general.candidate_font_weight(),
             animations: config.general.animations,
+            reverse_above: config.general.vertical_reverse_above,
             themes_stamp: 0,
             preedit: config.general.preedit,
             page_keys: config.general.page_keys(),
@@ -207,10 +263,13 @@ impl From<&Config> for RouterConfig {
             default_english: config.general.default_english,
             remember_mode_per_app: config.general.remember_mode_per_app,
             switch_mode: config.shortcut.switch_mode,
+            double_shift_input: config.general.double_shift_input,
             highlight_keys: config.shortcut.highlight_keys,
             toggle_punctuation: config.shortcut.toggle_punctuation,
             full_width: config.general.full_width_punctuation,
             english_full_width: config.general.english_full_width_punctuation,
+            pair_punctuation: config.general.pair_punctuation,
+            english_pair_punctuation: config.general.english_pair_punctuation,
             punct_commits: config.general.punct_commits,
             zhuyin: config.general.is_zhuyin(),
             apps: config.apps.clone(),
@@ -219,11 +278,18 @@ impl From<&Config> for RouterConfig {
                 (first.into(), second.into())
             },
             translate_selection: config.shortcut.translate_selection,
+            translate_panel: config.shortcut.translate_panel,
             predict: config.shortcut.predict,
+            pronounce: config.shortcut.pronounce,
+            commit_keys: config.shortcut.commit_keys(),
             toggle_traditional: config
                 .shortcut
                 .toggle_traditional
                 .filter(|key| *key != config.shortcut.translate_selection),
+            single_chars: single_chars_key(&config.shortcut),
+            next_word: next_word_key(&config.shortcut),
+            syllable_jump: config.shortcut.syllable_jump,
+            pick_char: pick_char_key(config),
             status_enabled: config.status_bar.enabled,
             status_pos: config.status_bar.x.zip(config.status_bar.y),
             status_size: config.status_bar.size.clamp(60, 150),
@@ -233,11 +299,14 @@ impl From<&Config> for RouterConfig {
             aux_code_key: config.general.aux_code_key(),
             aux_code_show: config.general.aux_code_show,
             translation_pos: config.general.translation_pos,
+            show_english_pronunciation: config.general.show_english_pronunciation,
+            candidate_diff_highlight: config.general.candidate_diff_highlight,
             key_hint: config.general.key_hint,
             key_hint_look: (
                 config.general.key_hint_opacity.clamp(30, 100),
                 config.general.key_hint_size.clamp(60, 150),
             ),
+            log_level: config.general.log_level,
         }
     }
 }
@@ -246,4 +315,53 @@ impl Default for RouterConfig {
     fn default() -> Self {
         Self::from(&Config::default())
     }
+}
+
+/// 组句里才拿走的组合键（单字模式、按词跳）的有效值：和别的组合键（翻译、AI、剪贴板、简繁、全半角）撞了，
+/// 或是「译词修饰键 + 数字」时不用，让那一项照旧——手改配置文件才会撞，设置程序录的时候就不让撞。
+fn composing_key(shortcut: &ShortcutConfig, combo: Option<KeyCombo>) -> Option<KeyCombo> {
+    let combo = combo?;
+    let others = [
+        Some(shortcut.translate_selection),
+        Some(shortcut.translate_panel),
+        Some(shortcut.predict),
+        Some(shortcut.clipboard),
+        shortcut.toggle_traditional,
+        shortcut.toggle_punctuation,
+    ];
+    let (first, second) = shortcut.translation_keys();
+    let translation =
+        combo.key.is_ascii_digit() && (combo.modifiers == first || combo.modifiers == second);
+    (!translation && !others.contains(&Some(combo))).then_some(combo)
+}
+
+/// 单字模式的有效组合键，见 [`composing_key`]。
+fn single_chars_key(shortcut: &ShortcutConfig) -> Option<KeyCombo> {
+    composing_key(shortcut, shortcut.single_chars)
+}
+
+/// 按词跳的有效组合键，见 [`composing_key`]；和单字模式撞了时让给单字模式。
+fn next_word_key(shortcut: &ShortcutConfig) -> Option<KeyCombo> {
+    composing_key(shortcut, shortcut.next_word)
+        .filter(|combo| shortcut.single_chars != Some(*combo))
+}
+
+/// 以词定字的有效组合键：在 [`composing_key`] 之上再让开单字模式、按词跳与**所有翻页键**。
+///
+/// 缺省翻页键是 `[` `]`；用户自己换了哪一组（`extra_page_keys` 里开了哪些），
+/// 这个快捷键就都不能再用那一组里的字符。
+fn pick_char_key(config: &Config) -> Option<KeyCombo> {
+    let shortcut = &config.shortcut;
+    let (previous, next) = config.general.page_keys();
+    let extra_page_chars: Vec<char> = PAGE_KEY_OPTIONS
+        .iter()
+        .filter(|pair| shortcut.extra_page_keys.contains(pair))
+        .flat_map(|pair| pair.chars())
+        .collect();
+    composing_key(shortcut, shortcut.pick_char)
+        .filter(|combo| shortcut.single_chars != Some(*combo))
+        .filter(|combo| shortcut.next_word != Some(*combo))
+        .filter(|combo| {
+            combo.key != previous && combo.key != next && !extra_page_chars.contains(&combo.key)
+        })
 }

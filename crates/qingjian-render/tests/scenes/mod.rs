@@ -115,9 +115,9 @@ pub fn keyboard_scenes() -> Vec<(&'static str, Keyboard)> {
     ]
 }
 
-/// 86 版五笔字根图，读随包的字形表（`assets/schemes/wubi86/roots86-glyphs.tsv`）。
+/// 86 版五笔字根图，读随包的字形表（`crates/qingjian-core/data/roots86-glyphs.tsv`）。
 fn wubi() -> Keyboard {
-    const TABLE: &str = include_str!("../../../../assets/schemes/wubi86/roots86-glyphs.tsv");
+    const TABLE: &str = include_str!("../../../qingjian-core/data/roots86-glyphs.tsv");
     let mut keys: Vec<(char, Keycap)> = Vec::new();
     for line in TABLE.lines().filter(|line| !line.starts_with('#')) {
         let fields: Vec<&str> = line.split('\t').collect();
@@ -200,6 +200,7 @@ pub fn cloud() -> Frame {
         .push(annotated(3, "你好吗", &[("hello?", Tone::Gloss)], true));
     frame.sentence = Some("你好，世界".to_owned());
     frame.footer = Some("1/3".to_owned());
+    frame.next_page = true;
     frame
 }
 
@@ -249,11 +250,14 @@ pub fn corrected_japanese() -> Frame {
         ],
         highlighted: Some(1),
         footer: None,
+        previous_page: false,
+        next_page: false,
         sentence: None,
         status: Some("已删除「开放」".to_owned()),
         mode: Mode::default(),
         columns: 0,
         column_ems: Vec::new(),
+        reversed: false,
     }
 }
 
@@ -264,11 +268,14 @@ pub fn probe() -> Frame {
         rows: vec![Row::plain(0, "青简 hello 🙂 日本語 骨直曜")],
         highlighted: None,
         footer: None,
+        previous_page: false,
+        next_page: false,
         sentence: None,
         status: None,
         mode: Mode::default(),
         columns: 0,
         column_ems: Vec::new(),
+        reversed: false,
     }
 }
 
@@ -309,11 +316,14 @@ pub fn aux_code() -> Frame {
         rows,
         highlighted: Some(0),
         footer: Some("1/1".into()),
+        previous_page: false,
+        next_page: false,
         sentence: None,
         status: None,
         mode: Mode::default(),
         columns: 0,
         column_ems: Vec::new(),
+        reversed: false,
     }
 }
 
@@ -336,11 +346,14 @@ pub fn short() -> Frame {
         ],
         highlighted: None,
         footer: None,
+        previous_page: false,
+        next_page: false,
         sentence: None,
         status: None,
         mode: Mode::default(),
         columns: 0,
         column_ems: Vec::new(),
+        reversed: false,
     }
 }
 
@@ -378,10 +391,13 @@ pub fn matrix() -> Frame {
         rows,
         highlighted: Some(6),
         footer: Some("2/9".to_owned()),
+        previous_page: true,
+        next_page: true,
         sentence: None,
         status: None,
         mode: Mode::default(),
         columns: 5,
         column_ems: vec![1.0; 5],
+        reversed: false,
     }
 }

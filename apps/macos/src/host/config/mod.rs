@@ -9,7 +9,7 @@ pub(super) use watch::ConfigWatch;
 use qingjian_platform::Config;
 use qingjian_render::TextSizes;
 
-use super::init::load_glossary;
+use super::init::{glossary_files, glossary_path, load_english_glossary, load_glossary};
 use super::*;
 
 impl Host {
@@ -17,13 +17,17 @@ impl Host {
     /// `[predict]` 变了（或 `force`）才重建 Predictor；最后刷新云朵标识、菜单勾选与设置窗口。
     pub fn apply_config(&mut self, force: bool) {
         let config = self.settings.config().clone();
-        self.engine.set_fuzzy(config.fuzzy);
+        self.engine.set_fuzzy(config.fuzzy.clone());
         self.engine.set_traditional(config.general.traditional());
         self.engine
             .set_full_width_punctuation(config.general.full_width_punctuation);
         self.apply_custom_phrases(&config);
         self.engine.set_mode_keys(config.shortcut.mode);
         self.engine.set_chinese_first(config.general.chinese_first);
+        self.engine
+            .set_spelling_correction(config.general.spelling_correction);
+        self.engine
+            .set_zero_initial_abbreviation(config.general.zero_initial_abbreviation);
         self.engine
             .set_emoji_limit(usize::from(config.general.emoji.get()));
         self.engine
@@ -41,6 +45,8 @@ impl Host {
             .set_adaptive_learning(config.general.adaptive_learning);
         self.engine.set_auto_space(config.general.auto_space);
         self.engine
+            .set_half_width_symbols(&config.general.half_width_symbols);
+        self.engine
             .set_shift_letter_compose(config.general.shift_letter.compose());
         self.apply_scheme(&config);
         self.engine
@@ -49,7 +55,11 @@ impl Host {
             .set_aux_keep_empty(config.general.aux_code_keep_empty);
         self.engine.set_aux_enabled(config.aux_code.enabled);
         self.engine.set_aux_show(config.general.aux_code_show);
+        self.engine
+            .set_aux_weighting(config.general.aux_code_weighting);
         self.engine.set_show_tones(config.general.show_tones);
+        self.engine
+            .set_calendar_shortcuts_first(config.general.calendar_shortcuts_first);
         self.aux_code_show = config.general.aux_code_show;
         if force || self.applied_aux_code.as_ref() != Some(&config.aux_code) {
             self.reload_aux_codes();
@@ -57,16 +67,28 @@ impl Host {
         self.engine
             .set_shuangpin_raw_preedit(config.general.shuangpin_raw_preedit);
         self.engine
+            .set_shuangpin_raw_window(config.general.shuangpin_raw_window);
+        self.engine
+            .set_shuangpin_full_pinyin(config.general.shuangpin_full_pinyin);
+        self.engine
             .set_hold_selections(config.general.hold_selections);
         self.engine
             .set_context_memory(config.model.context_memory_seconds);
         self.engine.set_learning(config.general.learning);
+        self.engine
+            .set_auto_phrase(config.auto_phrase.enabled, config.auto_phrase.max_chars);
         logging::set_level(config.general.log_level);
         self.translation_keys = config.shortcut.translation_keys();
         self.translate_keys = config.shortcut.translate_selection;
-        // 中英切换键：macOS 只认单击 Shift（勾上后 Caps Lock 退化成只管大小写），其余勾选项不用但要说一声
+        // 中英切换键：macOS 只认单击 Shift（勾上后 Caps Lock 退化成只管大小写），其余勾选项不用但要说一声。
+        // 关掉英文模式时 Shift 与 Caps Lock 两条路都不切
         self.mode_switch
-            .set_enabled(config.shortcut.switch_mode.shift);
+            .set_enabled(config.general.english_mode && config.shortcut.switch_mode.shift);
+        self.mode_switch
+            .set_english_off(!config.general.english_mode);
+        self.mode_switch.set_third_enabled(
+            config.general.double_shift_input == qingjian_platform::ThirdInputMethod::Vietnamese,
+        );
         if config.shortcut.switch_mode.control || config.shortcut.switch_mode.ctrl_alt_space {
             tracing::warn!(
                 "macOS 只支持单击 Shift 作为中英切换键，配置文件里写的 control / ctrl+alt+space 已忽略"
@@ -74,14 +96,24 @@ impl Host {
         }
         self.punctuation_keys = config.shortcut.toggle_punctuation;
         self.predict_keys = config.shortcut.predict;
+        self.translate_panel_keys = config.shortcut.translate_panel;
+        self.next_word_keys = next_word_key(&config.shortcut);
+        self.syllable_jump = config.shortcut.syllable_jump;
         self.page_size = config.general.page_size();
         self.cloud_slots = config.predict.slots;
         self.page_keys = config.general.page_keys();
         self.extra_page_keys = config.shortcut.extra_page_keys;
         self.highlight_keys = config.shortcut.highlight_keys;
+        self.extra_candidate_navigation = config.shortcut.extra_candidate_navigation;
         self.punct_commits = config.general.punct_commits;
         self.preedit_mode = config.general.preedit;
         self.translation_pos = config.general.translation_pos;
+        // 音标既要壳知道（画的时候用淡色），也要引擎知道（候选的 reading 才有内容）；
+        // 只设壳这边的话，开关打开后候选上什么都不会出现
+        self.engine
+            .set_show_english_pronunciation(config.general.show_english_pronunciation);
+        self.show_english_pronunciation = config.general.show_english_pronunciation;
+        self.candidate_diff_highlight = config.general.candidate_diff_highlight;
         self.english_candidates = config.general.english_candidates;
         self.apps = config.apps.clone();
         self.window.set_appearance(config.general.appearance());
@@ -93,9 +125,11 @@ impl Host {
         self.window.set_layout(config.general.layout);
         if self.layout != config.general.layout
             || self.horizontal_grid != config.general.horizontal_grid
+            || self.grid_page_keys != config.general.grid_page_keys
         {
             self.layout = config.general.layout;
             self.horizontal_grid = config.general.horizontal_grid;
+            self.grid_page_keys = config.general.grid_page_keys;
             self.session.collapse();
         }
         self.window.set_font(&config.general.font);
@@ -111,7 +145,7 @@ impl Host {
         if force || config.predict != self.applied_predict {
             if config.predict.enabled {
                 // 请求与 Token 记进统计页的云服务用量
-                let usage = paths::user_data_dir().map(|dir| dir.join(API_USAGE_FILE));
+                let usage = paths::user_dirs().map(|dirs| dirs.records().join(API_USAGE_FILE));
                 // 没密钥等失败只记日志、退回不联想：输入优先于一切附加功能
                 match CloudPredictor::new_with_usage(&config.predict, usage.clone()) {
                     Ok(predictor) => self.engine.set_predictor(Box::new(predictor)),
@@ -139,22 +173,22 @@ impl Host {
         if force || config.dictionaries != self.applied_dictionaries {
             self.reload_dictionaries();
         }
-        // 只有开关与选的模型变了才换；档位、前文记多久当场改
-        let wanted = (config.model.enabled, config.model.name);
-        let applied = self
+        // 只有开关、选的模型或知意的版本变了才换；档位、前文记多久当场改
+        let same = self
             .applied_model
             .as_ref()
-            .map(|model| (model.enabled, model.name));
-        if applied != Some(wanted) {
+            .is_some_and(|model| model.loads_same_model(&config.model));
+        if !same {
             self.unload_local_model();
             if config.model.enabled {
-                self.load_local_model(config.model.name);
+                self.load_local_model(&config.model);
             }
         }
         self.engine
             .set_choice_tier(config.model.zhiyi_tier.choice_tier());
         self.applied_model = Some(config.model.clone());
         let cloud_active = self.engine.prediction_enabled();
+        self.indicator.set_enabled(config.general.menubar_indicator);
         self.indicator.set_cloud(cloud_active);
         self.refresh_mode_ui();
         self.menu.sync(&config, cloud_active, self.settings.error());
@@ -173,6 +207,7 @@ impl Host {
             &self.update_status,
         );
         self.sync_update();
+        super::clipboard_process::sync(config.clipboard.enabled);
     }
 
     /// 配置里的自定义短语，`[general] system_text_replacements` 开着时再并上系统的文本替换，一起推给 Engine。
@@ -250,6 +285,27 @@ impl Host {
         if super::dictionaries::dictionary_files() != self.dictionary_files {
             self.reload_dictionaries();
         }
+        let glossaries = glossary_files();
+        if glossaries != self.glossary_files {
+            self.glossary_files = glossaries;
+            self.reload_glossaries();
+        }
+    }
+
+    /// 下载装上（或更新了）释义表：重算有表的学习语言，英→中表与当前学习语言的表都重装。
+    fn reload_glossaries(&mut self) {
+        self.languages = GLOSSARY_LANGUAGES
+            .into_iter()
+            .filter(|language| glossary_path(*language).is_ok())
+            .collect();
+        // 下载的删了、又没随包的：英文候选右侧留空
+        match load_english_glossary() {
+            Some(glossary) => self.engine.set_english_translator(Box::new(glossary)),
+            None => self.engine.set_english_translator(Box::new(NoTranslator)),
+        }
+        self.learning_language = None;
+        let general = self.settings.config().general.clone();
+        self.apply_learning_language(&general);
     }
 
     /// 激活期间的定时器每秒调一次：看配置文件，再看学习数据要不要落盘。
@@ -263,6 +319,7 @@ impl Host {
         self.themes
             .resolve(general.theme_id(), false)
             .with_text_sizes(sizes)
+            .with_user_font(!general.font.trim().is_empty())
             .with_animations(general.animations)
     }
 
@@ -314,19 +371,60 @@ impl Host {
         self.scheme_slot.apply(
             &mut self.engine,
             config,
-            paths::user_data_dir().as_deref(),
+            paths::custom_dir().as_deref(),
             paths::bundled_schemes_dir().as_deref(),
         );
         self.code_word_files = code_word_files();
     }
 }
 
-/// 用户 `code_dicts/` 的快照，只 stat。
+/// 按词跳的有效组合键：与已占用的其他组合键或「译词修饰键 + 数字」冲突时禁用，让给原功能。
+fn next_word_key(shortcut: &qingjian_platform::ShortcutConfig) -> Option<KeyCombo> {
+    let combo = shortcut.next_word?;
+    let others = [
+        Some(shortcut.translate_selection),
+        Some(shortcut.translate_panel),
+        Some(shortcut.predict),
+        Some(shortcut.clipboard),
+        shortcut.toggle_punctuation,
+    ];
+    let (first, second) = shortcut.translation_keys();
+    let translation =
+        combo.key.is_ascii_digit() && (combo.modifiers == first || combo.modifiers == second);
+    (!translation && !others.contains(&Some(combo))).then_some(combo)
+}
+
+/// 用户 `custom/code_dicts/` 的快照，只 stat。
 fn code_word_files() -> Vec<(std::path::PathBuf, Option<std::time::SystemTime>, u64)> {
-    paths::user_data_dir()
+    paths::custom_dir()
         .map(|dir| {
             let dir = qingjian_platform::code_schemes::user_words_dir(&dir);
             qingjian_platform::code_schemes::words_snapshot(&dir)
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_word_key;
+    use qingjian_platform::{KeyCombo, ShortcutConfig};
+
+    #[test]
+    fn next_word_key_yields_to_existing_shortcuts_and_translation_digits() {
+        let mut shortcut = ShortcutConfig::default();
+        assert_eq!(next_word_key(&shortcut), Some(KeyCombo::NEXT_WORD_DEFAULT));
+
+        shortcut.next_word = Some(shortcut.predict);
+        assert_eq!(next_word_key(&shortcut), None);
+
+        let (first, _) = shortcut.translation_keys();
+        shortcut.next_word = Some(KeyCombo {
+            modifiers: first,
+            key: '1',
+        });
+        assert_eq!(next_word_key(&shortcut), None);
+
+        shortcut.next_word = None;
+        assert_eq!(next_word_key(&shortcut), None);
+    }
 }

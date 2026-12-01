@@ -8,9 +8,9 @@ Qingjian remembers your typing habits so that words you use often rank higher. E
 
 ## What it remembers
 
-- Words you've picked, and which word you picked for a given stretch of pinyin.
+- Words you've picked, and which word you picked for a given stretch of pinyin; a word picked by its full pinyin also counts as picked for its abbreviation (pick 屎山 for `shishan` and it comes first for `ss` too).
 - Which words you tend to type together, which sentence conversion adjusts to.
-- Words you've created: when two words picked one after the other aren't in the dictionary together but you've picked them a few times, they're saved as one word; when you pick a stretch of pinyin in several steps and type it the same way a second time, it's saved as one word.
+- Words you've created: when you pick a stretch of pinyin in several steps (`shishan`: first 屎, then 山) and the result isn't in the dictionary, it's saved as one word right away, and next time it comes first for `shishan` and for the abbreviation `ss`; whole sentences work the same way (up to 20 characters): after picking 晓铭去了学校 piece by piece for `xiaomingqulexuexiao`, the same full pinyin or the sentence abbreviation `xmqlxx` brings it up first. A sentence picked in one go is also saved as a word when it's made of words of two or more characters, 6 characters or fewer in total, and not in the dictionary: pick 交易中心 for `jiaoyizhongxin` once, and next time `jyzx` brings it up first; if you delete it right away and pick something else instead, the word isn't kept. Two words picked one after the other across separate inputs are saved as one word after you've picked them a few times.
 - AI candidates you've picked (recorded by the reading you typed).
 - English words you've committed as typed.
 - Spelling corrections you've accepted; see [Sentences, abbreviations and correction](../input/sentence.md#Remembering-habitual-typos).
@@ -26,10 +26,13 @@ Cooling only affects ranking; the records themselves stay.
 
 While typing pinyin, right-click a candidate (on macOS you can also Control-click). Depending on the candidate, the menu offers these items, which apply only to the letters you're typing now:
 
+- **修改译文… (Edit translation…)**: correct the candidate's translation in your current learning language. The personal glossary overrides the bundled glossary and takes effect immediately.
+- **模型重新生成译文 (Regenerate translation with AI)**: asks your configured cloud model to translate the candidate into the current learning language, then saves the result to your personal glossary. This is shown only when both a learning language and the cloud service are enabled; no request is sent from private input fields.
 - **置顶 (Pin to top)**: from now on, typing the same letters puts this word first. It adds a top-weight entry to 自定义短语 (Custom phrases), where you can see it, change its weight or delete it; see [Custom phrases](phrases.md). Only the exact same letters count: abbreviated and full pinyin are separate.
 - **取消置顶 (Unpin)**: deletes that custom phrase.
 - **降权 (Demote)**: moves the word back one place; click again to move it further. Dictionary words can be demoted too.
 - **取消降权 (Undo demote)**: puts it back where it was.
+- **只上屏第一个字 / 第二个字 / 最后一个字 (Commit first / second / last character only)**: you want one character of a word rather than the whole word (`jiaoyizhongxin` but only 「易」). That character is committed, the pinyin is consumed up to its syllable, and the rest stays in the composition for the next pick. Only candidates of two or more characters offer these; a two-character candidate shows only "first character", which is then also the last.
 - **删除 (Delete)**: words you've created and AI candidates you've picked are deleted entirely; dictionary words aren't deleted, but all records about them are cleared and their original ranking is restored.
 
 The result is shown briefly beside the pinyin line (such as 已删除用户词「…」 "user word deleted") and disappears with the next key. While the menu is open, `Esc` only closes the menu.

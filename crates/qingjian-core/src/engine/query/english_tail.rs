@@ -1,4 +1,9 @@
-use super::*;
+use crate::engine::{
+    ENGLISH_SWITCH_PENALTY, ENGLISH_ZIPF_FLOOR, Learner, MIN_COMPLETION_LETTERS,
+    MIN_ENGLISH_TAIL_HEAD_LETTERS, MIN_ENGLISH_TAIL_LETTERS, MIN_PINYIN_LIKE_TAIL_LETTERS,
+};
+use crate::sentence::Conversion;
+use crate::{Candidate, CandidateKind, Engine, Segmentation, correction, parser};
 
 /// 「拼音头 + 英文尾」的切法：`woxiangxuehaorust` 切成头 `woxiangxuehao` 与尾 rust。
 /// 见 [`Engine::split_english_tail`]。
@@ -123,27 +128,33 @@ impl Engine {
     /// 头段只覆盖一部分音节，整段读法多出来的那几个音节会白拿一份按长度累积的个人加成。
     /// `woxiangxuexirust` 上实测头段拿 +6.9、整段拿 +21.2，个人模型越肥差距越大——
     /// 用户打得越多混输越打不出来。这是「哪种输入方式」的判断，本来也该由静态模型定，不归个人频次管。
+    ///
+    /// 例外：用户已经在这串完整键下明确选过中文词、或整段正好是一个用户自造词（例如 `nailong` 选过 奶龙）时，
+    /// 直接按拼音读，不再让英文尾段（`long` → 那long）把整段截断。
     pub(super) fn mixed_beats_plain(&self, scope: &str, tail: &EnglishTail) -> bool {
-        let comparable = |c: &Conversion| c.static_score - c.penalty;
-        // 拼音读法拿最好的切分去比：`zhegene` 的第一种切分是 zhe gen e（这跟阿，很差），zhe ge ne（这个呢）才是拼音该有的分数，
-        // 只比第一种，英文 gene 一点优势（或个人加成改了第一种切分里的字）就赢下来，这个 / 这个呢 整个打不出来
-        let convert = |text: &str, whole: bool| {
-            parser::segment(text)
-                .ok()?
-                .iter()
-                .take(PLAIN_SEGMENTATIONS)
-                .filter_map(|s| self.convert_sentence_with(&s.patterns(), true, whole))
-                .max_by(|a, b| comparable(a).total_cmp(&comparable(b)))
+        let Ok(plain_segmentations) = parser::segment(scope) else {
+            return false;
+        };
+        if self.has_chosen_plain_word(scope, &plain_segmentations) {
+            return false;
+        }
+        // 纯静态按整句同一个规则挑切分与最优路径（不带个人 n-gram 与用户权重）：
+        // 既避免切分器打平时的贪心切分（`zhengcenanti` 的 zheng cen an ti），
+        // 也避免个人 n-gram 把语言模型不认识的补充词库整词（`zhegene` 的 这个呢）抬成路径 1 后，
+        // 剥掉个人加成拿极低兜底静态分去和英文尾比、反让 `这gene` 胜出
+        let Ok(head_segmentations) = parser::segment(&scope[..tail.head_len]) else {
+            return false;
         };
         let (Some(head), Some(plain)) = (
-            convert(&scope[..tail.head_len], false),
-            convert(scope, true),
+            self.static_sentence(&head_segmentations, false),
+            self.static_sentence(&plain_segmentations, true),
         ) else {
             return false;
         };
         if head.has_placeholder() {
             return false;
         }
+        let comparable = |c: &Conversion| c.static_score - c.penalty;
         let mixed = comparable(&head) + tail.log_prob - ENGLISH_SWITCH_PENALTY;
         let plain_score = comparable(&plain);
         tracing::debug!(
@@ -152,9 +163,33 @@ impl Engine {
             plain = %plain.text, plain = plain_score,
             tail_log_prob = tail.log_prob, mixed,
             wins = mixed > plain_score,
-            "混输比分"
+            "mixed vs plain score"
         );
         mixed > plain_score
+    }
+
+    /// 整段完整切分是否命中了用户自造词，或用户在这串完整键下明确选过的词库词。
+    fn has_chosen_plain_word(&self, scope: &str, segmentations: &[Segmentation]) -> bool {
+        let dictionaries = self.all_dictionaries();
+        let user_words = self.learner.user_words();
+        for segmentation in segmentations {
+            if segmentation.incomplete_count() > 0 {
+                continue;
+            }
+            let patterns = segmentation.patterns();
+            if user_words.is_some_and(|words| !words.lookup_exact(&patterns).is_empty()) {
+                return true;
+            }
+            if dictionaries.iter().any(|dictionary| {
+                dictionary
+                    .lookup_exact(&patterns)
+                    .iter()
+                    .any(|hit| self.learner.choice_weight(scope, hit.text) > 0)
+            }) {
+                return true;
+            }
+        }
+        false
     }
 
     /// 头段拼音转成的汉字加上英文尾段：候选的音节是头段的全拼音节加上敲的尾段字母（上屏按它们消耗拼音）。

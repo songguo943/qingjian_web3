@@ -6,6 +6,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod docs;
+mod i18n;
 mod jobs;
 mod library;
 mod message;
@@ -79,8 +80,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let config = config.ok_or("找不到配置文件的位置")?;
-    let settings = Settings::load(config)?;
-    let mut options = WindowOptions::new("青简设置", (900.0, 680.0));
+    if let Some(dirs) = paths::user_dirs() {
+        dirs.prepare();
+    }
+    let mut settings = Settings::load(config);
+    let look = view::look::current();
+    let backdrop = view::look::backdrop(look);
+    settings.backdrop = backdrop.is_some();
+    let mut options = WindowOptions::new(
+        i18n::tr("common.window_title"),
+        view::look::window_size(look),
+    )
+    .backdrop(backdrop)
+    .custom_titlebar(look == bamboo_slip::Look::Fluent)
+    .unified_titlebar(look == bamboo_slip::Look::Mac);
     options.min_size = (640.0, 420.0);
     run_window(settings, options)?;
     Ok(())

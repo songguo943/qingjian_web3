@@ -6,16 +6,21 @@
 //! 写法统一：`控件::new(…).可选设置(…).build(ui, theme, 本地名, 消息)`，本地名在当前作用域下派生稳定 key。
 
 mod button;
+mod caption;
 mod chart;
 mod check_mark;
 mod checkbox;
 mod chevron;
 mod colors;
 mod dialog;
+mod download_row;
+mod fields;
+mod fluent;
 mod group;
 mod info;
-mod info_mark;
 mod key_recorder;
+mod link;
+mod mac;
 mod menu;
 mod nav_item;
 mod paragraph;
@@ -26,23 +31,33 @@ mod scroll_area;
 mod search_field;
 mod segmented;
 mod select;
+mod selector_bar;
 mod setting_row;
 mod slider;
 mod stepper;
+mod suggestions;
 mod switch;
 #[cfg(test)]
 mod tests;
 mod text_field;
 mod theme;
+mod toolbar;
+mod tooltip;
 
 pub use button::Button;
+pub use caption::{
+    CAPTION_BAR_HEIGHT, CAPTION_BUTTON_HEIGHT, CAPTION_BUTTON_WIDTH, caption_buttons,
+};
 pub use chart::{BarChart, Datum, Heatmap};
 pub use checkbox::Checkbox;
 pub use colors::WidgetColors;
 pub use dialog::dialog;
-pub use group::{group, section_title};
+pub use download_row::{DownloadLabels, DownloadRow, DownloadState};
+pub use fields::{FieldValue, field_points, fields};
+pub use group::{Branch, group, group_branches, section_title};
 pub use info::{info, info_with_link};
 pub use key_recorder::KeyRecorder;
+pub use link::Link;
 pub use menu::Menu;
 pub use nav_item::NavItem;
 pub use paragraph::paragraph;
@@ -52,9 +67,13 @@ pub use scroll_area::ScrollArea;
 pub use search_field::SearchField;
 pub use segmented::Segmented;
 pub use select::Select;
+pub use selector_bar::SelectorBar;
 pub use setting_row::SettingRow;
 pub use slider::Slider;
 pub use stepper::Stepper;
+pub use suggestions::{Suggestion, Suggestions};
 pub use switch::Switch;
-pub use text_field::{Edit, TextEdit, TextField};
-pub use theme::WidgetTheme;
+pub use text_field::{Edit, Flow, FlowTarget, TextEdit, TextField, TextFlow};
+pub use theme::{Look, WidgetTheme};
+pub use toolbar::toolbar;
+pub use tooltip::tooltip;

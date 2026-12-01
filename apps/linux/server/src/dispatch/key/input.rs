@@ -1,6 +1,7 @@
 //! 按键怎么作用到 Engine / 高亮上。分流规则与 macOS 壳的 `handle_text` / `handle_command` 对齐。
 
-use qingjian_core::{CandidateKind, QUESTION_PREFIX, punctuation};
+use qingjian_core::{Backspace, CandidateKind, QUESTION_PREFIX, punctuation};
+use qingjian_platform::CommitRoute;
 use qingjian_platform::protocol::KeyEvent;
 
 use super::{Effect, codes, with_prefix};
@@ -10,6 +11,9 @@ impl Router {
     /// 功能键靠键码，其余靠字符。组句中修饰键 + 数字是快捷键；带 Ctrl / Alt / Win 而没配到快捷键的键归应用。
     /// 表达式模式里 Shift + 数字打的是 `^ * ( )`，不当快捷键。
     pub(crate) fn apply_key(&mut self, event: &KeyEvent) -> Effect {
+        if let Some(effect) = self.apply_commit_key(event) {
+            return effect;
+        }
         if self.composing()
             && !self.engine.expression_mode()
             && let Some(digit) = codes::digit_key(event.virtual_key)
@@ -70,6 +74,28 @@ impl Router {
         with_prefix(flushed, effect, c)
     }
 
+    /// 组句中换过的上屏键（`[shortcut] commit_candidate` / `commit_raw`，怎么分见 `CommitKeys::route`）；
+    /// 注音的空格是一声、回车有自己的规则，不参与。返回 `None` 照原来的分派走。
+    fn apply_commit_key(&mut self, event: &KeyEvent) -> Option<Effect> {
+        if !self.composing() || self.engine.is_zhuyin_mode() {
+            return None;
+        }
+        let route = self.config.commit_keys.route(event);
+        if route == CommitRoute::Keep {
+            return None;
+        }
+        // 只有一个 `?`：上屏键就是「把这个 ? 上屏」，与空格、回车一样
+        if route != CommitRoute::Unbound && self.engine.bare_question() {
+            let english = event.modifiers.caps || event.modifiers.english_mode;
+            return Some(Effect::Changed(Some(self.restore_bare_question(english))));
+        }
+        Some(match route {
+            CommitRoute::Candidate => Effect::Changed(Some(self.commit_highlighted())),
+            CommitRoute::Raw => Effect::Changed(Some(self.engine.take_raw())),
+            CommitRoute::Unbound | CommitRoute::Keep => Effect::Navigated,
+        })
+    }
+
     /// 缓冲区里只有一个 `?`：清掉，还原成问号（按当前模式的全角设置转）。
     fn restore_bare_question(&mut self, english: bool) -> String {
         self.engine.clear();
@@ -84,6 +110,17 @@ impl Router {
 
     /// 退格 / Esc / 回车 / Tab / 方向键；没在组句时都交还应用。
     fn apply_function_key(&mut self, event: &KeyEvent) -> Effect {
+        // 退格先问 Core：组句刚被删空之后那一记重复要吞在输入法里（issue #932），
+        // 别让它接着删掉应用里已经上屏的字；Core 说 Released 才真的交给应用。
+        if event.virtual_key == codes::BACK {
+            return match self.engine.backspace(event.repeat) {
+                Backspace::Released => {
+                    self.engine.note_backspace();
+                    Effect::Passthrough
+                }
+                Backspace::Deleted | Backspace::Held => Effect::Changed(None),
+            };
+        }
         if !self.composing() {
             // 回车交给应用：文本流里是一个段落边界（macOS 壳同样记）
             if event.virtual_key == codes::RETURN {
@@ -100,10 +137,6 @@ impl Router {
             return Effect::Changed(Some(self.restore_bare_question(english)));
         }
         match event.virtual_key {
-            codes::BACK => {
-                self.engine.backspace();
-                Effect::Changed(None)
-            }
             codes::DELETE => {
                 self.engine.delete_forward();
                 Effect::Changed(None)
@@ -185,8 +218,7 @@ impl Router {
             || is_zhuyin_key
             || (c.is_ascii_uppercase() && self.config.shift_letter_compose)
         {
-            self.engine.push(c);
-            return Effect::Changed(None);
+            return Effect::Changed(self.push_letter(c));
         }
         if c.is_ascii_uppercase() {
             let raw = self.composing().then(|| self.engine.take_raw());
@@ -197,6 +229,19 @@ impl Router {
             return self.apply_punctuation(c, event);
         }
         self.apply_printable(c, event)
+    }
+
+    fn push_letter(&mut self, character: char) -> Option<String> {
+        let topped = self
+            .engine
+            .code_tops(character)
+            .then(|| self.commit_highlighted());
+        self.engine.push(character);
+        let committed: String = topped
+            .into_iter()
+            .chain(self.engine.commit_unique_code())
+            .collect();
+        (!committed.is_empty()).then_some(committed)
     }
 
     /// 当前模式开着全角就让 Core 转（数字后的 `.` 与小键盘的键保持半角）；转不了的原样交给应用并告知 Core。
@@ -317,7 +362,8 @@ impl Router {
         if c != '\''
             && (expression
                 || self.engine.question_mode()
-                || (self.config.punct_commits && punctuation::converts(c)))
+                || ((self.config.punct_commits || self.engine.composing_code())
+                    && punctuation::converts(c)))
         {
             // 高亮候选没吃完拼音时它留在组句里：连同前面留着的先交给应用，标点才接得在后面
             let committed = self.commit_highlighted() + &self.engine.take_held();
@@ -336,8 +382,12 @@ impl Router {
         (digit <= page_size && index < self.candidate_count()).then_some(index)
     }
 
-    /// 上屏高亮候选；没有候选时缓冲原样上屏。
+    /// 上屏高亮候选；纯形码空码清除，其他无候选时缓冲原样上屏。
     fn commit_highlighted(&mut self) -> String {
+        if self.engine.composing_code() && self.candidate_count() == 0 {
+            self.engine.clear();
+            return String::new();
+        }
         match self.commit_index(self.highlight) {
             Some(text) => text,
             None => self.engine.take_raw(),

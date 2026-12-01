@@ -6,6 +6,8 @@
 
 mod animation;
 mod app;
+mod appearance;
+mod backdrop;
 mod canvas;
 mod color;
 mod error;
@@ -21,7 +23,9 @@ mod ui;
 mod widgets;
 
 pub use animation::{Easing, Keyframe, Keyframes};
-pub use app::{App, Runner, Waker};
+pub use app::{App, Runner, Waker, WindowCommand};
+pub use appearance::Accent;
+pub use backdrop::Backdrop;
 pub use canvas::Canvas;
 pub use color::Color;
 pub use error::RenderError;
@@ -30,21 +34,26 @@ pub use error::RenderError;
 pub use fonts::directwrite as system_fonts;
 pub use fonts::{FontLibrary, UiFont};
 #[cfg(feature = "host")]
-pub use host::{HostError, TITLEBAR, WindowOptions, run as run_window, set_clipboard};
+pub use host::{
+    HostError, ParentWindow, TITLEBAR, WindowOptions, run as run_window, set_clipboard,
+};
 pub use scene::{BoxPaint, Effect, EffectKind, Fill, Icon, Scene, Visual};
 pub use stage::{Painted, Stage};
 pub use svg_image::SvgImage;
 pub use text::font::{FamilyId, FamilyList, FamilyTable, FontSpec, FontWeight};
 pub use text::{Decoration, TextPainter, TextSize, TextStyle};
 pub use ui::{
-    ElementState, Elements, Event, Interact, Interaction, Key, KeyCode, KeyPress, Modifiers,
-    Response, ScrollExtent, Searchable, TextInput, Ui,
+    Cursor, ElementState, Elements, Event, Interact, Interaction, Key, KeyCode, KeyPress,
+    Modifiers, Response, ScrollExtent, Searchable, TextInput, Ui, WindowRegion,
 };
 pub use widgets::{
-    BarChart, Button, Checkbox, Datum, Edit, Heatmap, KeyRecorder, Menu, NavItem, PopupMenu,
-    ProgressBar, ScrollArea, SearchField, Segmented, Select, SettingRow, Slider, Stepper, Switch,
-    TextEdit, TextField, WidgetColors, WidgetTheme, dialog, group, info, info_with_link, paragraph,
-    section_title,
+    BarChart, Branch, Button, CAPTION_BAR_HEIGHT, CAPTION_BUTTON_HEIGHT, CAPTION_BUTTON_WIDTH,
+    Checkbox, Datum, DownloadLabels, DownloadRow, DownloadState, Edit, FieldValue, Flow,
+    FlowTarget, Heatmap, KeyRecorder, Link, Look, Menu, NavItem, PopupMenu, ProgressBar,
+    ScrollArea, SearchField, Segmented, Select, SelectorBar, SettingRow, Slider, Stepper,
+    Suggestion, Suggestions, Switch, TextEdit, TextField, TextFlow, WidgetColors, WidgetTheme,
+    caption_buttons, dialog, field_points, fields, group, group_branches, info, info_with_link,
+    paragraph, section_title, toolbar, tooltip,
 };
 
 /// 使用方建树用的布局类型、自己画图标用的路径与混合模式，与这里是同一个 taffy、tiny-skia。

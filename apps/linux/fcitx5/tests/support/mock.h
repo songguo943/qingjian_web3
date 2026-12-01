@@ -45,7 +45,7 @@ struct Mock {
         int fd = accept(listener, nullptr, nullptr);
         auto opened = readMessage(fd).at("OpenSession");
         const auto session = opened.at("session");
-        assert(opened.at("protocol") == 9);
+        assert(opened.at("protocol") == 10);
         writeMessage(fd, {{"Update", {{"session", session}, {"linux_ui", {{"version", mode == "mismatch" ? 2 : 3}}}}}});
         if (mode == "mismatch") { close(fd); return; }
         auto identity = readMessage(fd).at("LinuxHello");
@@ -96,6 +96,7 @@ struct Mock {
                     frame["candidates"]["items"][2]["translation"]["senses"][0] = {
                         {"text", "開発する"}, {"annotation", "v. 開発(かいはつ)する"}, {"fresh", true}};
                 }
+                if (mode == "custom") frame["candidates"]["items"][2]["kind"] = {{"Custom", 1}};
                 if (mode == "cloud") {
                     frame["candidates"]["items"][2]["kind"] = "Cloud";
                     frame["sentence"] = "你好世界";

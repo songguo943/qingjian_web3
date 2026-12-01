@@ -2,8 +2,10 @@
 
 mod clipboard;
 mod cloud;
+mod contacts;
 mod dictionaries;
 mod display;
+mod follow_up;
 mod keys;
 mod options;
 mod prediction;
@@ -16,7 +18,7 @@ use std::sync::OnceLock;
 
 use qingjian_core::{
     CandidateList, Engine, NoTranscriber, RomajiComposer, ShapeDecoder, SurroundingText,
-    SwipeDecoder, SwipeLexicon, TraditionalVariant, Transcriber,
+    SwipeDecoder, SwipeLexicon, TraditionalVariant, Transcriber, differs_from_lead,
 };
 
 use crate::frame::{Frame, FrameCandidate};
@@ -31,6 +33,12 @@ pub struct Session {
 
     preedit: String,
 
+    /// 光标在 `preedit` 里的字符下标。
+    preedit_cursor: usize,
+
+    /// `preedit` 里九宫格选定的音节（字符下标，起止），见 [`Frame::preedit_pinned`]。
+    preedit_pinned: (usize, usize),
+
     pinyin_choices: Vec<String>,
 
     /// 不在组句时候选条上的补全（邮箱后缀、算式结果）：上屏前删掉光标前几个字符、要上屏的文字，下标同帧里的候选；空即没在补全。
@@ -39,7 +47,7 @@ pub struct Session {
     /// 日语罗马音模式的缓冲区；`Some` 时敲键、选词都走它，不经拼音引擎（还没有日语词库，见 Core 的 `japanese`）。
     kana: Option<RomajiComposer>,
 
-    /// 五笔码表的位置（随包数据里的 `wubi86.tsv`）；切到五笔时才读。
+    /// 五笔码表的位置（随包数据里的 `wubi86.qj`）；切到五笔时才读。
     code_table: PathBuf,
 
     /// 随包数据目录，换学习语言时从这里装释义表。
@@ -54,11 +62,35 @@ pub struct Session {
     /// 挂着的附加词库，见 [`Self::sync_dictionaries`]。
     dictionaries: Vec<Mounted>,
 
+    /// 挂着的学习语言释义表文件，变了就重挂；不翻译时为 `None`。
+    glossary: Option<Mounted>,
+
     /// 这段组句的光标前后文，发云联想时用；见 [`Self::set_surrounding`]。
     surrounding: Option<SurroundingText>,
 
     /// 插进候选的整句补全在第几个；选它走 `accept_prediction`。
     sentence_at: Option<usize>,
+
+    /// 上屏通讯录里的名字后给不给这个人的电话、邮箱（键盘设置里的开关）。
+    contact_details: bool,
+
+    /// 刚上屏的通讯录名字，候选条上正放着它的电话、邮箱；光标前的文字不再以它结尾、或有别的操作就清掉。
+    after_contact: Option<String>,
+
+    /// 中文词上屏后候选条给不给联想词（键盘设置里的开关）。
+    follow_ups: bool,
+
+    /// 长候选（4 字及以上）里与首选不一样的字用主题差异色标出（外观设置里的开关）。
+    candidate_diff_highlight: bool,
+
+    /// 候选条上放着联想词时，刚上屏的那段文字；光标前的文字不再以它结尾、或有别的操作就清掉。
+    after_commit: Option<String>,
+
+    /// 联想词在 `completions` 里从第几个开始；选到这之后的走 [`qingjian_core::Engine::commit_follow_up`]。
+    follow_up_at: Option<usize>,
+
+    /// 删除键上划刚清掉的文字，候选条上放着「撤销」；光标前又有字、或有别的操作就清掉。
+    cleared: Option<String>,
 
     /// 快捷翻译、常用语编辑这些工具框开着：打的字不进应用，不发云联想。
     tools_open: bool,
@@ -85,14 +117,24 @@ impl Session {
             engine,
             candidates: CandidateList::default(),
             preedit: String::new(),
+            preedit_cursor: 0,
+            preedit_pinned: (0, 0),
             pinyin_choices: Vec::new(),
             completions: Vec::new(),
             kana: None,
             traditional_variant: TraditionalVariant::Taiwan,
             dictionaries: Vec::new(),
+            glossary: None,
             surrounding: None,
             sentence_at: None,
             tools_open: false,
+            contact_details: false,
+            after_contact: None,
+            follow_ups: true,
+            candidate_diff_highlight: true,
+            after_commit: None,
+            follow_up_at: None,
+            cleared: None,
             transcriber: Box::new(NoTranscriber),
             swipe_decoder: Box::new(ShapeDecoder),
             swipe_pinyin: OnceLock::new(),
@@ -108,10 +150,15 @@ impl Session {
         self.engine.flush_learning();
         self.candidates.items.clear();
         self.preedit.clear();
+        self.preedit_cursor = 0;
         self.pinyin_choices.clear();
         self.surrounding = None;
         self.sentence_at = None;
         self.completions.clear();
+        self.after_contact = None;
+        self.after_commit = None;
+        self.follow_up_at = None;
+        self.cleared = None;
         if let Some(kana) = &mut self.kana {
             kana.clear();
         }
@@ -119,9 +166,15 @@ impl Session {
 
     fn refresh(&mut self, commit: String) -> Frame {
         self.pinyin_choices.clear();
+        self.preedit_pinned = (0, 0);
         self.completions.clear();
+        self.after_contact = None;
+        self.after_commit = None;
+        self.follow_up_at = None;
+        self.cleared = None;
         if let Some(kana) = &self.kana {
             self.preedit = kana.preedit();
+            self.preedit_cursor = self.preedit.chars().count();
             let candidates = kana
                 .candidates()
                 .iter()
@@ -132,21 +185,28 @@ impl Session {
                 commit,
                 replace: 0,
                 preedit: self.preedit.clone(),
+                preedit_cursor: self.preedit_cursor,
+                preedit_pinned: (0, 0),
                 notice: String::new(),
                 pinyin_choices: Vec::new(),
                 candidates,
                 expression: false,
+                single_chars: false,
             };
         }
         if self.engine.composition().is_empty() {
             self.candidates.items.clear();
             self.preedit.clear();
+            self.preedit_cursor = 0;
         } else {
             match self.engine.query() {
                 Ok(mut query) => {
                     query.candidates.items.truncate(Frame::MAX_CANDIDATES);
                     self.engine.annotate(&mut query.candidates);
                     self.preedit = query.marked_text();
+                    self.preedit_cursor = query.marked_cursor();
+                    let held = query.held.chars().count();
+                    self.preedit_pinned = (held, held + self.engine.nine_key_pinned());
                     self.pinyin_choices = std::mem::take(&mut query.pinyin_choices);
                     self.candidates = query.candidates;
                 }
@@ -154,6 +214,7 @@ impl Session {
                 Err(error) => {
                     tracing::debug!(%error, "查询失败，退回原始输入");
                     self.preedit = self.engine.held_text() + self.engine.composition().text();
+                    self.preedit_cursor = self.preedit.chars().count();
                     self.candidates.items.clear();
                 }
             }
@@ -168,15 +229,30 @@ impl Session {
             commit,
             replace: 0,
             preedit: self.preedit.clone(),
+            preedit_cursor: self.preedit_cursor,
+            preedit_pinned: self.preedit_pinned,
             notice: String::new(),
             pinyin_choices: self.pinyin_choices.clone(),
             candidates: self
                 .candidates
                 .items
                 .iter()
-                .map(FrameCandidate::from)
+                .map(|candidate| {
+                    let diff = if self.candidate_diff_highlight {
+                        self.candidates
+                            .items
+                            .first()
+                            .map_or_else(Vec::new, |lead| differs_from_lead(lead, candidate))
+                    } else {
+                        Vec::new()
+                    };
+                    FrameCandidate::from(candidate)
+                        .with_contact(self.engine.is_contact(&candidate.text))
+                        .with_diff(diff)
+                })
                 .collect(),
             expression: self.engine.expression_mode() || self.engine.unicode_entry(),
+            single_chars: self.engine.composition().single_chars(),
         }
     }
 }

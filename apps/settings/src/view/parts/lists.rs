@@ -1,16 +1,21 @@
-//! 词库、码表的清单：每本一行（勾选开关、条数与许可证、移除），随包领域词库排成两列，末尾一行导入按钮。
+//! 词库、码表的清单：每本一行（勾选开关、条数与许可证、移除），随包领域词库排成两列，清单上面一行导入按钮（见 [`with_actions`]）。
+//! 照系统设置画时一本一行设置：名字下面一行灰字写「条数 · 许可」，右边只放开关与「…」，导出、移除收进「…」的菜单。
 
 use bamboo_slip::taffy::{
     AlignItems, Dimension, FlexDirection, FlexWrap, JustifyContent, LengthPercentage,
     LengthPercentageAuto, NodeId, Rect, Size, Style,
 };
-use bamboo_slip::{Button, Checkbox, RenderError, SettingRow, Ui, Visual, info_with_link};
+use bamboo_slip::{Button, Checkbox, Look, RenderError, SettingRow, Ui, Visual, info_with_link};
 use qingjian_dictionary::GENERAL_DICTIONARY;
 
+use crate::i18n::{tr, tr_args};
 use crate::library::{Entry, Kind};
-use crate::message::Message;
+use crate::message::{Message, Popup};
+use crate::stats::compact;
 use crate::view::Page;
 use crate::view::parts::actions::with_notice;
+use crate::view::parts::controls::switch;
+use crate::view::parts::menus::anchor;
 
 /// 随包领域词库名字的统一前缀。
 const DOMAIN_PREFIX: &str = "青简领域词库：";
@@ -27,6 +32,9 @@ pub fn entry_row(
     info: Option<&str>,
 ) -> Result<NodeId, RenderError> {
     let theme = &page.theme;
+    if theme.look != Look::Plain {
+        return native_row(ui, page, kind, entry, (toggle, removable, info));
+    }
     let checkbox = match toggle {
         Some((on, toggle)) => Checkbox::new(on && !entry.broken, &entry.name)
             .disabled(entry.broken)
@@ -60,16 +68,28 @@ pub fn entry_row(
         None => checkbox,
     };
     let detail = if entry.broken {
-        "文件坏了，打不开".to_owned()
+        tr("lists.broken").to_owned()
     } else if entry.license.is_empty() {
         count(entry.entries)
     } else {
-        format!("{} · {}", count(entry.entries), entry.license)
+        format!(
+            "{} · {}",
+            count(entry.entries),
+            license_label(&entry.license)
+        )
     };
     let detail = text(ui, page, &detail)?;
     let mut trailing = vec![detail];
+    if removable && kind == Kind::Dictionary {
+        trailing.push(Button::new(tr("lists.export")).build(
+            ui,
+            theme,
+            ("export", kind, entry.stem.as_str()),
+            Message::ExportDict(entry.stem.clone()),
+        )?);
+    }
     if removable {
-        trailing.push(Button::new("移除").build(
+        trailing.push(Button::new(tr("lists.remove")).build(
             ui,
             theme,
             ("remove", kind, entry.stem.as_str()),
@@ -110,10 +130,89 @@ pub fn entry_row(
     )
 }
 
+/// 照系统设置画的一本：见文件头。
+fn native_row(
+    ui: &mut Ui<Message>,
+    page: &Page,
+    kind: Kind,
+    entry: &Entry,
+    (toggle, removable, info): (Option<(bool, Message)>, bool, Option<&str>),
+) -> Result<NodeId, RenderError> {
+    let theme = &page.theme;
+    let detail = if entry.broken {
+        tr("lists.broken").to_owned()
+    } else {
+        let license = if entry.license.is_empty() {
+            tr("lists.license_unknown").to_owned()
+        } else {
+            license_label(&entry.license)
+        };
+        format!("{} · {}", count(entry.entries), license)
+    };
+    let mut controls = Vec::new();
+    if let Some((on, message)) = toggle {
+        controls.push(
+            switch(page, on && !entry.broken)
+                .disabled(entry.broken)
+                .build(ui, theme, ("entry", kind, entry.stem.as_str()), message)?,
+        );
+    }
+    let index = page
+        .settings
+        .library
+        .imported(kind)
+        .iter()
+        .position(|imported| imported.stem == entry.stem);
+    if let Some(index) = index.filter(|_| removable) {
+        let popup = Popup::Entry(kind, index);
+        controls.push(Button::new("⋯").build(
+            ui,
+            theme,
+            anchor(popup),
+            Message::OpenMenu(popup),
+        )?);
+    }
+    let control = ui.scene().node(
+        Style {
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            gap: page.gap(10.0),
+            ..Style::default()
+        },
+        Visual::Group,
+        &controls,
+    )?;
+    // 装好的下载词库在「可下载的词库」里也有同名的一行
+    let row = SettingRow::new(&entry.name)
+        .id(&entry.stem)
+        .control(control);
+    // 有说明的（笔画码表的笔顺写法）说明在上、条数许可在下
+    match info {
+        Some(info) => {
+            let caption = text(ui, page, &detail)?;
+            row.info(info).caption(caption).build(ui, theme)
+        }
+        None => row.detail(&detail).build(ui, theme),
+    }
+}
+
 /// 随包词库（通用词库与领域词库）：两列勾选，名字后面跟条数。
 pub fn domain_grid(ui: &mut Ui<Message>, page: &Page) -> Result<NodeId, RenderError> {
     let config = &page.settings.config.dictionaries;
     let mut cells = Vec::new();
+    if let Some(base) = &page.settings.library.base {
+        let toggle = Message::Set("dictionaries", "base", toml_edit::Value::from(!config.base));
+        let checkbox = Checkbox::new(config.base && !base.broken, tr("dictionaries.base"))
+            .disabled(base.broken)
+            .build(ui, &page.theme, ("domain", base.stem.as_str()), toggle)?;
+        let detail = if base.broken {
+            tr("lists.broken").to_owned()
+        } else {
+            count(base.entries)
+        };
+        let detail = text(ui, page, &detail)?;
+        cells.push(grid_cell(ui, page, &[checkbox, detail])?);
+    }
     for entry in &page.settings.library.domains {
         // 通用词库缺省开着，关掉是记进 disabled；领域词库缺省关着，打开是记进 domains
         let (on, message) = if entry.stem == GENERAL_DICTIONARY {
@@ -149,20 +248,7 @@ pub fn domain_grid(ui: &mut Ui<Message>, page: &Page) -> Result<NodeId, RenderEr
             .disabled(entry.broken)
             .build(ui, &page.theme, ("domain", entry.stem.as_str()), message)?;
         let detail = text(ui, page, &count(entry.entries))?;
-        cells.push(ui.scene().node(
-            Style {
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::CENTER,
-                gap: page.gap(8.0),
-                size: Size {
-                    width: Dimension::percent(0.5),
-                    height: Dimension::auto(),
-                },
-                ..Style::default()
-            },
-            Visual::Group,
-            &[checkbox, detail],
-        )?);
+        cells.push(grid_cell(ui, page, &[checkbox, detail])?);
     }
     let gap = LengthPercentage::length(page.px(14.0));
     ui.scene().node(
@@ -186,6 +272,33 @@ pub fn domain_grid(ui: &mut Ui<Message>, page: &Page) -> Result<NodeId, RenderEr
     )
 }
 
+/// 随包词库格子里的一格：占半行，勾选框后面跟条数。
+fn grid_cell(
+    ui: &mut Ui<Message>,
+    page: &Page,
+    children: &[NodeId],
+) -> Result<NodeId, RenderError> {
+    ui.scene().node(
+        Style {
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            gap: page.gap(8.0),
+            size: Size {
+                width: Dimension::percent(0.5),
+                height: Dimension::auto(),
+            },
+            ..Style::default()
+        },
+        Visual::Group,
+        children,
+    )
+}
+
+/// 列表接上它的操作行（新增、导入、添加）：三套外观都放在列表上面，列表再长也不用滚到底才点得到。
+pub fn with_actions(items: Vec<NodeId>, actions: Vec<NodeId>) -> Vec<NodeId> {
+    actions.into_iter().chain(items).collect()
+}
+
 /// 末尾的导入行：按钮，导入中变灰，结果显示在下面。
 pub fn import_row(
     ui: &mut Ui<Message>,
@@ -196,9 +309,9 @@ pub fn import_row(
 ) -> Result<NodeId, RenderError> {
     let running = page.settings.import.running() == Some(kind);
     let button = Button::new(if running {
-        "导入中…"
+        tr("lists.importing")
     } else {
-        "选择文件…"
+        tr("lists.choose_files")
     })
     .disabled(page.settings.import.running().is_some())
     .build(ui, &page.theme, ("import", kind), Message::Import(kind))?;
@@ -243,12 +356,24 @@ fn text(ui: &mut Ui<Message>, page: &Page, text: &str) -> Result<NodeId, RenderE
 
 /// 条数：上万的写成「3.2 万条」。
 fn count(entries: usize) -> String {
-    if entries >= 10_000 {
-        let tens = (entries as f64 / 1000.0).round() / 10.0;
-        format!("{tens} 万条")
-    } else {
-        format!("{entries} 条")
+    match compact(entries as u64) {
+        Some((number, unit)) => tr_args("lists.entries_large", &[("n", &number), ("unit", &unit)]),
+        None => tr_args("lists.entries", &[("n", &entries)]),
     }
+}
+
+/// SPDX 许可表达式写成好读的：`MIT AND CC-BY-SA-4.0` → `MIT / CC BY-SA 4.0`。
+pub fn license_label(spdx: &str) -> String {
+    spdx.split(" AND ")
+        .map(|id| match id.strip_prefix("CC-") {
+            Some(rest) => match rest.rsplit_once('-') {
+                Some((terms, version)) => format!("CC {terms} {version}"),
+                None => format!("CC {rest}"),
+            },
+            None => id.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(" / ")
 }
 
 #[cfg(test)]
@@ -257,6 +382,7 @@ mod tests {
 
     #[test]
     fn counts_read_naturally() {
+        bamboo_slip_i18n::pin_locale("zh-Hans");
         assert_eq!(count(865), "865 条");
         assert_eq!(count(32_456), "3.2 万条");
         assert_eq!(count(87_000), "8.7 万条");

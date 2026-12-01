@@ -2,24 +2,36 @@
 
 use bamboo_slip::taffy::NodeId;
 use bamboo_slip::{Menu, RenderError, Ui};
-use qingjian_core::{LEARNING_LANGUAGES, TraditionalVariant};
-use qingjian_platform::{EmojiCount, KeyHintMode, Scheme};
+use qingjian_core::{TraditionalVariant, learning_languages};
+use qingjian_platform::{
+    EmojiCount, GeneralConfig, KeyHintMode, Scheme, ThirdInputMethod, UI_LANGUAGE_DEFAULT,
+    UI_LANGUAGE_SYSTEM,
+};
 
+use crate::i18n::{CATALOG, tr, tr_args};
+use crate::library::Kind;
 use crate::message::{Message, Popup};
 use crate::support::Feature;
 use crate::view::Page;
 
-/// 形码方案下拉框里「关」那一项。
-pub const CODE_OFF: &str = "关";
-
 const CODE_OFF_KEY: &str = "off";
 
-/// 下拉框的本地名，菜单靠它找位置。
-pub fn anchor(popup: Popup) -> &'static str {
-    match popup {
+/// 下拉框（或「…」按钮）的本地名，菜单靠它找位置。
+pub fn anchor(popup: Popup) -> (&'static str, usize) {
+    let name = match popup {
+        Popup::Entry(kind, index) => {
+            let name = match kind {
+                Kind::Dictionary => "more-dictionary",
+                Kind::CodeWords => "more-code-words",
+                Kind::CodeTable => "more-code-table",
+            };
+            return (name, index);
+        }
+        Popup::Choice(local) => return (local, 0),
         Popup::Font => "font",
         Popup::Scheme => "scheme",
         Popup::Code => "code",
+        Popup::AutoPhraseLength => "auto-phrase-length",
         Popup::LearningLanguage => "learning-language",
         Popup::Traditional => "traditional",
         Popup::Emoji => "emoji",
@@ -27,7 +39,10 @@ pub fn anchor(popup: Popup) -> &'static str {
         Popup::Symbols => "symbols",
         Popup::KeyHint => "key-hint",
         Popup::AuxScheme => "aux-scheme",
-    }
+        Popup::UiLanguage => "ui-language",
+        Popup::ThirdInput => "third-input",
+    };
+    (name, 0)
 }
 
 /// 下拉框还没画过（拿不到位置）时不出。
@@ -56,7 +71,7 @@ pub fn scheme_options(page: &Page) -> Vec<(String, String)> {
 
 /// 形码下拉的选项（名字，配置写法）：「关」在最前，后面是各套方案。
 pub fn code_options(page: &Page) -> Vec<(String, String)> {
-    std::iter::once((CODE_OFF.to_owned(), CODE_OFF_KEY.to_owned()))
+    std::iter::once((tr("common.off").to_owned(), CODE_OFF_KEY.to_owned()))
         .chain(
             page.settings
                 .library
@@ -65,6 +80,34 @@ pub fn code_options(page: &Page) -> Vec<(String, String)> {
                 .map(|entry| (entry.label.clone(), entry.id.clone())),
         )
         .collect()
+}
+
+/// 配置里的界面语言，没写时是缺省的那一种，好在下拉框里对上。
+pub fn ui_language(general: &GeneralConfig) -> &str {
+    match general.ui_language.trim() {
+        "" => UI_LANGUAGE_DEFAULT,
+        tag => tag,
+    }
+}
+
+/// 界面语言下拉的选项（名字，配置写法）：「跟随系统」在最前，后面每种语言用它自己的叫法。
+pub fn ui_language_options() -> Vec<(&'static str, &'static str)> {
+    std::iter::once((tr("appearance.follow_system"), UI_LANGUAGE_SYSTEM))
+        .chain(
+            CATALOG
+                .languages()
+                .into_iter()
+                .map(|(tag, name)| (name, tag)),
+        )
+        .collect()
+}
+
+/// 第三输入法下拉框里的名字。
+pub fn third_input_label(method: ThirdInputMethod) -> &'static str {
+    match method {
+        ThirdInputMethod::Off => tr("third_input.off"),
+        ThirdInputMethod::Vietnamese => tr("third_input.vietnamese"),
+    }
 }
 
 pub fn menu(
@@ -76,15 +119,29 @@ pub fn menu(
     let Some(rect) = ui.rect(ui.key(anchor(popup))) else {
         return Ok(None);
     };
+    if let Popup::Entry(kind, index) = popup {
+        return entry_menu(ui, page, (kind, index), rect, window);
+    }
     let general = &page.settings.config.general;
     let strings = |values: Vec<String>| -> Vec<toml_edit::Value> {
         values.into_iter().map(toml_edit::Value::from).collect()
     };
     let (key, labels, values, selected): (&str, Vec<String>, Vec<toml_edit::Value>, Option<usize>) =
         match popup {
+            Popup::AutoPhraseLength => {
+                let count = page.settings.config.auto_phrase.max_chars.clamp(2, 10);
+                (
+                    "max_chars",
+                    (2..=10)
+                        .map(|n| tr_args("input.phrase_chars", &[("n", &n)]))
+                        .collect(),
+                    (2..=10).map(toml_edit::Value::from).collect(),
+                    Some(count - 2),
+                )
+            }
             Popup::Font => {
                 let families = page.settings.fonts.as_deref().unwrap_or_default();
-                let labels = std::iter::once("系统字体".to_owned())
+                let labels = std::iter::once(tr("common.system_font").to_owned())
                     .chain(families.iter().cloned())
                     .collect();
                 let values: Vec<String> = std::iter::once(String::new())
@@ -115,17 +172,17 @@ pub fn menu(
             }
             Popup::LearningLanguage => (
                 "learning_language",
-                LEARNING_LANGUAGES
+                learning_languages()
                     .iter()
                     .map(|(_, label)| (*label).to_owned())
                     .collect(),
                 strings(
-                    LEARNING_LANGUAGES
+                    learning_languages()
                         .iter()
                         .map(|(code, _)| (*code).to_owned())
                         .collect(),
                 ),
-                LEARNING_LANGUAGES
+                learning_languages()
                     .iter()
                     .position(|(code, _)| *code == general.learning_language),
             ),
@@ -178,6 +235,32 @@ pub fn menu(
                     .iter()
                     .position(|mode| *mode == general.key_hint),
             ),
+            Popup::UiLanguage => {
+                let (labels, values): (Vec<String>, Vec<String>) = ui_language_options()
+                    .into_iter()
+                    .map(|(label, tag)| (label.to_owned(), tag.to_owned()))
+                    .unzip();
+                let selected = values.iter().position(|tag| *tag == ui_language(general));
+                ("ui_language", labels, strings(values), selected)
+            }
+            Popup::ThirdInput => (
+                "double_shift_input",
+                ThirdInputMethod::ALL
+                    .iter()
+                    .map(|method| third_input_label(*method).to_owned())
+                    .collect(),
+                strings(
+                    ThirdInputMethod::ALL
+                        .iter()
+                        .map(|method| method.key().to_owned())
+                        .collect(),
+                ),
+                ThirdInputMethod::ALL
+                    .iter()
+                    .position(|method| *method == general.double_shift_input),
+            ),
+            // 上面已经交给 entry_menu；Choice 的菜单在建那一行时建
+            Popup::Entry(..) | Popup::Choice(_) => return Ok(None),
             Popup::Emoji | Popup::Kaomoji | Popup::Symbols => {
                 let (key, count) = match popup {
                     Popup::Emoji => ("emoji", general.emoji),
@@ -186,10 +269,7 @@ pub fn menu(
                 };
                 (
                     key,
-                    EmojiCount::LABELS
-                        .iter()
-                        .map(|&label| label.to_owned())
-                        .collect(),
+                    (0..=EmojiCount::MAX).map(EmojiCount::label).collect(),
                     (0..=EmojiCount::MAX)
                         .map(|count| toml_edit::Value::from(i64::from(count)))
                         .collect(),
@@ -198,6 +278,7 @@ pub fn menu(
             }
         };
     let section = match popup {
+        Popup::AutoPhraseLength => "auto_phrase",
         Popup::AuxScheme => "aux_code",
         _ => "general",
     };
@@ -219,6 +300,36 @@ pub fn menu(
             &page.theme,
             "menu",
             move |index| Message::set(section, key, values[index].clone()),
+            Message::CloseMenu,
+        )
+        .map(Some)
+}
+
+/// 导入的词库、码表那一行「…」的菜单：词库能导出，都能移除。从按钮下面往下开（没有选中项）。
+fn entry_menu(
+    ui: &mut Ui<Message>,
+    page: &Page,
+    (kind, index): (Kind, usize),
+    rect: (f32, f32, f32, f32),
+    window: (f32, f32),
+) -> Result<Option<NodeId>, RenderError> {
+    let Some(entry) = page.settings.library.imported(kind).get(index) else {
+        return Ok(None);
+    };
+    let mut items = Vec::new();
+    let mut messages = Vec::new();
+    if kind == Kind::Dictionary {
+        items.push(tr("lists.export"));
+        messages.push(Message::ExportDict(entry.stem.clone()));
+    }
+    items.push(tr("lists.remove"));
+    messages.push(Message::Remove(kind, entry.stem.clone()));
+    Menu::new(&items, None, rect, window)
+        .build(
+            ui,
+            &page.theme,
+            "menu",
+            move |index| messages[index].clone(),
             Message::CloseMenu,
         )
         .map(Some)

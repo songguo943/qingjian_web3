@@ -13,6 +13,7 @@ import app.qingjian.inputmethod.core.frame.Candidate
 import app.qingjian.inputmethod.keyboard.Haptics
 import app.qingjian.inputmethod.panel.base.PanelIcons
 import app.qingjian.inputmethod.popup.ChoicePopup
+import app.qingjian.inputmethod.settings.ToolbarTool
 import app.qingjian.inputmethod.theme.Palette
 
 /**
@@ -26,10 +27,15 @@ class CandidateBarView(
     /** 候选字号档的倍数：调大时条跟着高，候选不被截。 */
     textScale: Float,
     private val source: StripSource,
+    /** 工具栏中间那排放的工具（用户定制的）。 */
+    tools: List<ToolbarTool>,
     private val listener: Listener,
 ) : View(context) {
     interface Listener {
         fun onSelect(index: Int)
+
+        /** 点了拼音行：光标挪到第 [index] 个字之后。 */
+        fun onMoveCaret(index: Int)
 
         /** 长按气泡里选了译词：上屏第 [index] 个候选的第 [sense] 条译文。 */
         fun onSelectTranslation(index: Int, sense: Int)
@@ -37,8 +43,14 @@ class CandidateBarView(
         /** 长按气泡里选了「删除」：删第 [index] 个候选（用户词、学习记录）。 */
         fun onForget(index: Int)
 
-        /** 工具栏上点了一个图标；调高度在这里自己处理，不会传出去。 */
-        fun onToolbar(action: Toolbar.Action)
+        /** 工具栏中间那排点了一个工具；调高度在这里自己处理，不会传出去。 */
+        fun onToolbar(tool: ToolbarTool)
+
+        /** 工具栏左端的 logo：进功能面板。 */
+        fun openFunctions()
+
+        /** 工具栏右端：收起键盘。 */
+        fun hideKeyboard()
 
         /** 拖动调高度：[deltaPx] 是手指相对按下处往上走的距离，[done] 表示手指抬起。 */
         fun onResizeDrag(deltaPx: Float, done: Boolean)
@@ -49,8 +61,8 @@ class CandidateBarView(
 
     private val density = resources.displayMetrics.density
     val barHeight = 62f * density * maxOf(1f, textScale)
-    private val strip = CandidateStrip(density, barHeight, textScale)
-    private val toolbar = Toolbar(context, palette, density, barHeight)
+    private val strip = CandidateStrip(density, barHeight, textScale, palette.gloss)
+    private val toolbar = Toolbar(context, palette, density, barHeight, tools)
     private val resizeHandle = ResizeHandle(
         palette, density, barHeight,
         onDrag = listener::onResizeDrag,
@@ -78,7 +90,14 @@ class CandidateBarView(
     private val expandable: Boolean get() = strip.candidates.isNotEmpty()
 
     /** 显示的是工具栏：横滑滑的是它中间那排图标，不是整条。 */
-    private val toolbarShown: Boolean get() = !resizing && strip.isEmpty
+    /** 工具栏位置上的一句提示与点它要做的事；null 是没有提示。几秒后、出候选或点过就收起。 */
+    private var notice: Pair<String, () -> Unit>? = null
+    private val clearNotice = Runnable {
+        notice = null
+        invalidate()
+    }
+
+    private val toolbarShown: Boolean get() = !resizing && strip.isEmpty && notice == null
 
     /** 候选能用的宽度：有 ⌄ 时让出那一格。 */
     private val stripWidth: Int get() = if (expandable) width - expandSlot.toInt() else width
@@ -94,6 +113,12 @@ class CandidateBarView(
 
     private val scroller = OverScroller(context)
 
+    /** 这一下按在拼音行上：左右拖是挪光标，不滚候选、不弹译词。 */
+    private var onPreedit = false
+
+    /** 拖动中光标上次挪到的位置（拼音行第几个字之后）；还没挪过为 -1。 */
+    private var dragCaret = -1
+
     private val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent): Boolean {
             scroller.forceFinished(true)
@@ -101,6 +126,10 @@ class CandidateBarView(
         }
 
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
+            if (onPreedit) {
+                dragCaret(e2.x)
+                return true
+            }
             if (toolbarShown) {
                 toolbar.scrollTo(toolbar.offset + dx, width)
                 invalidate()
@@ -111,6 +140,7 @@ class CandidateBarView(
         }
 
         override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
+            if (onPreedit) return true
             if (toolbarShown) {
                 scroller.fling(toolbar.offset.toInt(), 0, -vx.toInt(), 0, 0, toolbar.maxOffset(width).toInt(), 0, 0)
             } else {
@@ -123,7 +153,7 @@ class CandidateBarView(
         override fun onLongPress(e: MotionEvent) = openTranslations(e)
 
         override fun onSingleTapUp(e: MotionEvent): Boolean {
-            tap(e.x)
+            tap(e.x, e.y)
             return true
         }
     })
@@ -135,10 +165,19 @@ class CandidateBarView(
     /** 拼音行右侧的提示（删候选的结果）由渲染器从 Rust 那边的帧里取，这里只要拼音和候选。 */
     fun show(preedit: String, candidates: List<Candidate>) {
         closePopup()
+        if (preedit.isNotEmpty() || candidates.isNotEmpty()) clearNotice.run()
         strip.show(preedit, candidates)
         scroller.forceFinished(true)
         scrollTo(0, 0)
         repaint()
+    }
+
+    /** 在工具栏的位置放一句提示 [message]，点它执行 [action]（打开对应的设置页）。 */
+    fun showNotice(message: String, action: () -> Unit) {
+        notice = message to action
+        removeCallbacks(clearNotice)
+        postDelayed(clearNotice, NOTICE_MS)
+        invalidate()
     }
 
     /** 进入拖动调高度（功能面板里点「键盘高度」）。 */
@@ -165,6 +204,7 @@ class CandidateBarView(
 
     override fun onDraw(canvas: Canvas) = when {
         resizing -> resizeHandle.draw(canvas, width)
+        strip.isEmpty && notice != null -> toolbar.drawNotice(canvas, width, notice!!.first)
         strip.isEmpty -> toolbar.draw(canvas, width)
         else -> {
             strip.draw(canvas, scrollX, stripWidth)
@@ -178,7 +218,15 @@ class CandidateBarView(
     override fun onTouchEvent(event: MotionEvent): Boolean = when {
         resizing -> resizeHandle.onTouch(event, width)
         popup.showing -> onPopupTouch(event)
-        else -> gestures.onTouchEvent(event)
+        else -> {
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                onPreedit = !strip.isEmpty && strip.caretAt(event.x, event.y) >= 0
+                dragCaret = -1
+                // 长按一触发 GestureDetector 就不再给拖动；按在拼音行上先停一停再拖也要跟
+                gestures.setIsLongpressEnabled(!onPreedit)
+            }
+            gestures.onTouchEvent(event)
+        }
     }
 
     /** 钉在右端的 ⌄：与候选行同一高度居中，左边一道短竖线隔开。 */
@@ -191,18 +239,46 @@ class CandidateBarView(
         PanelIcons.draw(canvas, PanelIcons.Icon.EXPAND, left + expandSlot / 2, cy, 24 * density, expandIcon)
     }
 
-    private fun tap(x: Float) {
+    /**
+     * 沿拼音行拖：光标跟着手指落到最近的字缝，每过一格轻震一下（#881）。
+     * 拼音行按视图坐标画、不随候选滚动；新的一帧到了缝的位置会变，所以每次按手指重新找。
+     */
+    private fun dragCaret(x: Float) {
+        val caret = strip.caretNear(x)
+        if (caret < 0 || caret == dragCaret) return
+        dragCaret = caret
+        Haptics.tap(context)
+        listener.onMoveCaret(caret)
+    }
+
+    private fun tap(x: Float, y: Float) {
         if (expandable && x >= stripWidth) {
             listener.onExpand()
+            return
+        }
+        // 拼音行钉在视口上，不随候选滚动，按视图坐标查
+        val caret = strip.caretAt(x, y)
+        if (caret >= 0) {
+            listener.onMoveCaret(caret)
             return
         }
         if (!strip.isEmpty) {
             strip.indexAt(x + scrollX).takeIf { it >= 0 }?.let(listener::onSelect)
             return
         }
-        when (val action = toolbar.actionAt(x, width)) {
-            Toolbar.Action.RESIZE -> resizing = true
-            else -> listener.onToolbar(action)
+        notice?.let { (_, action) ->
+            clearNotice.run()
+            action()
+            return
+        }
+        when {
+            toolbar.onLogo(x) -> listener.openFunctions()
+            toolbar.onHide(x, width) -> listener.hideKeyboard()
+            else -> when (val tool = toolbar.toolAt(x, width)) {
+                null -> Unit
+                ToolbarTool.RESIZE -> resizing = true
+                else -> listener.onToolbar(tool)
+            }
         }
     }
 
@@ -263,4 +339,8 @@ class CandidateBarView(
     }
 
     private fun maxScroll(): Int = (strip.contentWidth - stripWidth).toInt().coerceAtLeast(0)
+
+    private companion object {
+        const val NOTICE_MS = 5000L
+    }
 }
