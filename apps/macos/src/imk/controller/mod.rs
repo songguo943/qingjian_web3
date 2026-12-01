@@ -139,6 +139,7 @@ define_class!(
                     h.engine.enter_input_box();
                     h.refresh_text_replacements();
                     h.reload_config_if_changed();
+                    h.refresh_choice_tier();
                     h.mode_switch.reset();
                     let english = h.english_mode();
                     let vietnamese = h.vietnamese_mode();

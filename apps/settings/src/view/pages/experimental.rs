@@ -273,6 +273,10 @@ fn card(ui: &mut Ui<Message>, page: &Page, entry: &ModelEntry) -> Result<Vec<Nod
     let state = status.state(installed.then_some(false));
     let native = theme.look != Look::Plain;
     let size = megabytes(entry.bytes());
+    let memory = tr_args(
+        "experimental.memory_about",
+        &[("size", &megabytes(entry.estimated_memory_bytes()))],
+    );
     let row = DownloadRow::new(&entry.name, state, labels())
         .detail(description(entry))
         .highlight((native && entry.recommended).then(|| tr("experimental.recommended")))
@@ -281,7 +285,13 @@ fn card(ui: &mut Ui<Message>, page: &Page, entry: &ModelEntry) -> Result<Vec<Nod
             fields(
                 ui,
                 theme,
-                &[(tr("dictionaries.size"), FieldValue::Text(&size))],
+                &[
+                    (tr("dictionaries.size"), FieldValue::Text(&size)),
+                    (
+                        tr("experimental.estimated_memory"),
+                        FieldValue::Text(&memory),
+                    ),
+                ],
             )
         })
         .blocked(entry.needs_newer_app())
