@@ -9,9 +9,10 @@ use std::sync::mpsc::{TryRecvError, channel};
 use qingjian_core::sentence::SentenceScorer;
 use qingjian_neural::zhiyi::ChoiceScorer;
 use qingjian_neural::{CharScorer, NeuralError, P2cScorer};
-use qingjian_platform::{LocalModel, LocalModelConfig};
+use qingjian_platform::{LocalModel, LocalModelConfig, ZhiyiTier};
 
 mod loaded;
+mod power;
 mod rescore_monitor;
 
 pub use loaded::LoadedModel;
@@ -174,12 +175,35 @@ impl Host {
         }
     }
 
+    /// 按当前配置与 macOS 电源 / 低电量状态刷新知意实际档位（微秒级无感切换，不重载模型）。
+    pub fn refresh_choice_tier(&mut self) {
+        let Some(tier) = self.applied_model.as_ref().map(|model| model.zhiyi_tier) else {
+            return;
+        };
+        let resolved = power::resolve_tier(tier);
+        self.engine.set_choice_tier(resolved);
+        if tier == ZhiyiTier::Auto {
+            if self.last_resolved_tier != Some(resolved) {
+                self.last_resolved_tier = Some(resolved);
+                tracing::info!(
+                    ?resolved,
+                    on_battery = power::on_battery(),
+                    low_power = power::low_power_mode(),
+                    "zhiyi auto tier updated from power state"
+                );
+            }
+        } else {
+            self.last_resolved_tier = None;
+        }
+    }
+
     /// 防抖到点：把攒着的整句路径送去后台，开始轮询。
     pub fn start_rescoring(&mut self) {
         if self.engine.composition().is_empty() {
             self.rescore.stop();
             return;
         }
+        self.refresh_choice_tier();
         if self.engine.request_rescoring() {
             self.rescore.start_polling();
         }

@@ -226,6 +226,7 @@ pub fn init(mtm: MainThreadMarker, info: &BundleInfo) -> Result<(), HostError> {
             rescore: RescoreMonitor::new(mtm),
             model_loader: None,
             applied_model: None,
+            last_resolved_tier: None,
             updates: paths::user_dirs().map(|dirs| {
                 qingjian_update::Checker::new(dirs.cache().join(UPDATE_STATE_FILE), version)
             }),

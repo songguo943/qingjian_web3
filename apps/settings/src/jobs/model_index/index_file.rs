@@ -85,4 +85,19 @@ mod tests {
     fn refuses_a_newer_index_format() {
         assert!(IndexFile::parse(br#"{"format": 2, "models": []}"#).is_err());
     }
+
+    #[test]
+    fn builtin_models_report_estimated_memory() {
+        let models = IndexFile::parse(include_bytes!("builtin.json")).unwrap();
+        for id in ["zhiyi", "zhiyi-feather", "hanzhang-tongbian"] {
+            let entry = models
+                .iter()
+                .find(|entry| entry.id == id)
+                .unwrap_or_else(|| panic!("builtin index missing {id}"));
+            assert!(
+                entry.estimated_memory_bytes() >= entry.bytes(),
+                "{id} 预计内存不应小于模型包体积"
+            );
+        }
+    }
 }

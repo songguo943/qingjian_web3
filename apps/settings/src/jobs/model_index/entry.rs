@@ -135,6 +135,23 @@ impl ModelEntry {
         self.variant().map_or(0, |variant| variant.bytes)
     }
 
+    /// 加载并运行这个模型后输入法进程预计多占的常驻内存（字节，按实测与运行时开销估算）。
+    pub fn estimated_memory_bytes(&self) -> u64 {
+        let pkg = self.bytes();
+        match (self.id.as_str(), self.engine, self.engine.runtime()) {
+            ("zhiyi", _, Runtime::Candle) => 230_000_000,
+            ("zhiyi", _, Runtime::Onnx) => 130_000_000,
+            ("zhiyi-feather", _, Runtime::Candle) => 190_000_000,
+            ("zhiyi-feather", _, Runtime::Onnx) => 95_000_000,
+            ("hanzhang-tongbian", _, _) if cfg!(target_arch = "x86_64") => 45_000_000,
+            ("hanzhang-tongbian", _, _) => 70_000_000,
+            // 清单以后新增模型按包大小加运行时与词表开销估算
+            (_, Engine::Zhiyi, _) => pkg.saturating_add(65_000_000),
+            (_, Engine::Hanzhang, _) => pkg.saturating_mul(3) / 2,
+            (_, Engine::Unknown, _) => pkg,
+        }
+    }
+
     pub fn target(&self) -> Option<Target> {
         let variant = self.variant()?;
         Some(Target {
