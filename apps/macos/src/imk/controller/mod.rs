@@ -70,6 +70,14 @@ define_class!(
             match (event, client) {
                 (Some(event), Some(client)) => {
                     self.note_event_controller();
+                    host::with(|h| {
+                        if !h.indicator.is_active() {
+                            let english = h.english_mode();
+                            let vietnamese = h.vietnamese_mode();
+                            h.indicator.activate(english, vietnamese);
+                            h.watch.start();
+                        }
+                    });
                     let client = TextClient::new(client);
                     // panic 拦下后把缓冲区原样上屏，这个按键交还给应用
                     catch_panic("handleEvent", || {
@@ -174,14 +182,20 @@ define_class!(
         #[unsafe(method(deactivateServer:))]
         fn deactivate_server(&self, sender: Option<&AnyObject>) {
             let client = sender.map(TextClient::new);
+            let is_current = self.clear_active();
             // 被莫名切回 ABC 时靠这一行查：切到了谁、在哪个应用里、是不是密码框
             tracing::info!(
                 app = client.and_then(|c| c.bundle_identifier()).as_deref().unwrap_or("-"),
                 next_source = crate::app::input_source::current_id().as_deref().unwrap_or("-"),
                 secure_input = crate::imk::secure_input::enabled(),
+                stale = !is_current,
                 "deactivateServer"
             );
-            self.clear_active();
+            // 跨应用切换时，旧会话的 deactivateServer 常比新会话的 activateServer 晚几百毫秒到达；
+            // 此时已由新会话接管，不能再收起菜单栏「中 / 英」图标、停定时器或打断新会话的组句。
+            if !is_current {
+                return;
+            }
             let done = catch_panic("deactivateServer", || {
                 if let Some(client) = client {
                     self.commit_vietnamese(client);

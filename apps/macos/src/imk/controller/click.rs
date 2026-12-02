@@ -162,16 +162,20 @@ impl QingjianInputController {
         LAST_ACTIVE.with(|active| *active.borrow_mut() = Some(controller));
     }
 
-    pub(super) fn clear_active(&self) {
+    /// 若当前激活控制器就是自己（或尚无激活控制器）则清空并返回 `true`；
+    /// 若已有新会话接管则返回 `false`，供 `deactivateServer:` 忽略旧应用迟到的停用通知。
+    pub(super) fn clear_active(&self) -> bool {
         ACTIVE.with(|active| {
             let mut active = active.borrow_mut();
-            if active
-                .as_deref()
-                .is_some_and(|current| std::ptr::eq(current, self))
-            {
-                *active = None;
+            match active.as_deref() {
+                Some(current) if std::ptr::eq(current, self) => {
+                    *active = None;
+                    true
+                }
+                Some(_) => false,
+                None => true,
             }
-        });
+        })
     }
 
     /// 做右键菜单里的一项：重新查一遍（排序会变），结果那句话显示在拼音行右侧，敲下一键就没了。

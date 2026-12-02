@@ -109,6 +109,11 @@ impl ModeIndicator {
         }
     }
 
+    /// 状态项当前是否处于激活态（已展开或等待展开）。
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
     /// 输入法激活：展开状态项并开始轮询；停用时安排的收起取消。
     pub fn activate(&mut self, english: bool, vietnamese: bool) {
         if let Some(timer) = self.collapse_timer.take() {
