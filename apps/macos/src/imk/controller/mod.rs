@@ -135,12 +135,13 @@ define_class!(
                     tracing::info!(%bundle, "当前应用");
                 }
                 host::with(|h| {
-                    h.engine.set_application(bundle);
+                    h.engine.set_application(bundle.clone());
                     h.engine.enter_input_box();
                     h.refresh_text_replacements();
                     h.reload_config_if_changed();
                     h.refresh_choice_tier();
                     h.mode_switch.reset();
+                    h.activate_app_mode(bundle.as_deref());
                     let english = h.english_mode();
                     let vietnamese = h.vietnamese_mode();
                     h.indicator.activate(english, vietnamese);
@@ -255,6 +256,7 @@ impl QingjianInputController {
     /// 修饰键事件：Shift 按下 / 抬起交给 `host/mode/switch` 的 `Host::shift_event` 判定单击；切到英文时把组句里的拼音原样上屏
     /// （要借文本客户端，所以放在 Host 借用之外，同定时器那条路）。
     fn handle_shift_event(&self, event: &NSEvent, client: TextClient<'_>) {
+        self.note_application(&client);
         let key = event.keyCode();
         let down = event.modifierFlags().contains(NSEventModifierFlags::Shift);
         if host::with(|h| h.shift_event(key, down)).unwrap_or(false) {

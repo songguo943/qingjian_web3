@@ -8,6 +8,7 @@
 //! 所以「按住 Shift 按了系统快捷键再松开」会被误判成一次单击。
 //! 勾上之后中英由本模块决定，Caps Lock 退化成只管大小写。
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::imk::modifiers;
@@ -61,6 +62,21 @@ pub struct ModeSwitch {
 
     /// 第一下完整 Shift 单击等待第二下；超时后才落实成单击，避免双击时先闪一次中间状态。
     pending_tap: Option<Instant>,
+
+    /// 是否已经套用过一次配置策略；用于首次初始化 `default_english`，后续无关配置热加载不重置当前模式。
+    policy_applied: bool,
+
+    /// 新应用默认英文（仅在勾了「单击 Shift」时生效）。
+    default_english: bool,
+
+    /// 按应用 bundle identifier 记住中英（及第三输入法）状态（仅在勾了「单击 Shift」且本次进程运行期间有效）。
+    remember_per_app: bool,
+
+    /// 当前激活应用的规范化（小写）bundle identifier；未知宿主为 `None`。
+    active_app: Option<String>,
+
+    /// 按小写 bundle identifier 记住的 `(english, vietnamese)` 状态。
+    app_modes: HashMap<String, (bool, bool)>,
 }
 
 impl ModeSwitch {
@@ -82,29 +98,88 @@ impl ModeSwitch {
         self.english_off
     }
 
-    pub fn set_english_off(&mut self, off: bool) {
-        self.english_off = off;
-    }
-
     pub fn set_third_enabled(&mut self, enabled: bool) {
         self.third_enabled = enabled;
         if !enabled {
             self.vietnamese = false;
             self.pending_tap = None;
+            for (_, vietnamese) in self.app_modes.values_mut() {
+                *vietnamese = false;
+            }
         }
     }
 
-    /// 配置里的开关变了。
-    pub fn set_enabled(&mut self, enabled: bool) {
-        if self.enabled == enabled {
+    /// 套用中英切换与记忆策略；只有策略字段真正变化（或首次初始化）才重置当前与已记住的状态。
+    pub fn apply_policy(
+        &mut self,
+        enabled: bool,
+        english_off: bool,
+        default_english: bool,
+        remember_per_app: bool,
+    ) {
+        if self.policy_applied
+            && self.enabled == enabled
+            && self.english_off == english_off
+            && self.default_english == default_english
+            && self.remember_per_app == remember_per_app
+        {
             return;
         }
+        let was_enabled = self.enabled;
+        self.policy_applied = true;
         self.enabled = enabled;
-        // 关掉时退回中文，免得留着上次切出来的英文模式
-        if !enabled {
-            self.english = false;
+        self.english_off = english_off;
+        self.default_english = default_english;
+        self.remember_per_app = remember_per_app;
+        self.app_modes.clear();
+        self.pending_tap = None;
+        if enabled {
+            self.english = default_english;
             self.vietnamese = false;
-            self.pending_tap = None;
+            if remember_per_app && let Some(app) = self.active_app.clone() {
+                self.app_modes.insert(app, (self.english, false));
+            }
+        } else {
+            self.english = false;
+            if was_enabled || english_off || !self.third_enabled {
+                self.vietnamese = false;
+            }
+        }
+    }
+
+    /// 切换到指定应用：开启「单击 Shift」与「按应用记住中英模式」时恢复该应用上次状态（无记录用默认模式）。
+    /// 返回模式是否发生变化。
+    pub fn activate_app(&mut self, bundle: Option<&str>) -> bool {
+        let next_app = bundle
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_ascii_lowercase);
+        self.active_app = next_app.clone();
+        if !self.enabled || !self.remember_per_app {
+            return false;
+        }
+        let (english, mut vietnamese) = match next_app {
+            Some(app) => *self
+                .app_modes
+                .entry(app)
+                .or_insert((self.default_english, false)),
+            None => (self.default_english, false),
+        };
+        if !self.third_enabled {
+            vietnamese = false;
+        }
+        let changed = self.english != english || self.vietnamese != vietnamese;
+        self.english = english;
+        self.vietnamese = vietnamese;
+        changed
+    }
+
+    fn remember_current(&mut self) {
+        if !self.enabled || !self.remember_per_app {
+            return;
+        }
+        if let Some(app) = self.active_app.clone() {
+            self.app_modes.insert(app, (self.english, self.vietnamese));
         }
     }
 
@@ -159,6 +234,7 @@ impl ModeSwitch {
         } else {
             self.english = true;
         }
+        self.remember_current();
     }
 
     fn double_switch(&mut self) {
@@ -177,6 +253,7 @@ impl ModeSwitch {
             self.vietnamese = true;
             self.last_foreign_vietnamese = true;
         }
+        self.remember_current();
     }
 
     /// 修饰键事件：`key_code` 那次按下（`down`）。构成一次「单击 Shift」返回 `true`。
@@ -335,6 +412,29 @@ impl Host {
         self.last_osd_caps = None;
     }
 
+    /// 应用切换时按需恢复该应用上次记住的中英状态；状态变化时记一条日志。
+    pub fn activate_app_mode(&mut self, bundle: Option<&str>) -> bool {
+        let changed = self.mode_switch.activate_app(bundle);
+        if changed {
+            tracing::info!(
+                bundle = bundle.unwrap_or("-"),
+                english = self.english_mode(),
+                vietnamese = self.vietnamese_mode(),
+                "restored per-app input mode"
+            );
+        }
+        changed
+    }
+
+    /// 静默同步菜单栏「中 / 英」状态与 OSD 基准值，不弹出右上角切换提示。
+    pub fn sync_mode_indicator_silently(&mut self) {
+        let english = self.english_mode();
+        let vietnamese = self.vietnamese_mode();
+        self.indicator.update(english, vietnamese);
+        self.last_osd_english = Some(english);
+        self.last_osd_vietnamese = Some(vietnamese);
+    }
+
     /// 任一按键按下：除 Shift 自己以外的任何键（含别的修饰键）都作废待定的单击 Shift
     /// （Shift + 字母 / Shift + Cmd 组合都不该被当成单击）。
     pub fn note_key(&mut self, key_code: u16) -> bool {
@@ -367,7 +467,7 @@ mod tests {
 
     fn enabled() -> ModeSwitch {
         let mut switch = ModeSwitch::default();
-        switch.set_enabled(true);
+        switch.apply_policy(true, false, false, false);
         switch
     }
 
@@ -515,5 +615,118 @@ mod tests {
         assert!(!switch.resolve_pending_at(at(430)));
         assert!(!switch.english());
         assert!(!switch.vietnamese());
+    }
+
+    #[test]
+    fn apps_remember_independent_modes_case_insensitively() {
+        let mut switch = ModeSwitch::default();
+        switch.apply_policy(true, false, false, true);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+
+        // 首次进入两个应用均用默认中文
+        assert!(!switch.activate_app(Some("com.tencent.xinWeChat")));
+        assert!(!switch.english());
+        assert!(!switch.activate_app(Some("com.apple.Terminal")));
+        assert!(!switch.english());
+
+        // 终端内单击 Shift 切英文
+        assert!(!switch.shift_event_at(LEFT_SHIFT, true, at(0)));
+        assert!(switch.shift_event_at(LEFT_SHIFT, false, at(40)));
+        assert!(switch.english());
+
+        // 切回微信恢复中文，再回终端（大小写不同）恢复英文
+        assert!(switch.activate_app(Some("com.tencent.xinWeChat")));
+        assert!(!switch.english());
+        assert!(switch.activate_app(Some("COM.APPLE.TERMINAL")));
+        assert!(switch.english());
+    }
+
+    #[test]
+    fn unknown_app_does_not_overwrite_known_app_memory() {
+        let mut switch = ModeSwitch::default();
+        switch.apply_policy(true, false, true, true);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+
+        // 默认英文，微信切到中文
+        assert!(!switch.activate_app(Some("com.tencent.xinWeChat")));
+        assert!(switch.english());
+        assert!(!switch.shift_event_at(LEFT_SHIFT, true, at(0)));
+        assert!(switch.shift_event_at(LEFT_SHIFT, false, at(40)));
+        assert!(!switch.english());
+
+        // 未知宿主用默认英文，且切换不污染微信记录
+        assert!(switch.activate_app(None));
+        assert!(switch.english());
+        assert!(!switch.activate_app(Some("")));
+        assert!(switch.english());
+
+        // 回到微信仍是中文
+        assert!(switch.activate_app(Some("com.tencent.xinWeChat")));
+        assert!(!switch.english());
+    }
+
+    #[test]
+    fn only_mode_policy_changes_reset_remembered_modes() {
+        let mut switch = ModeSwitch::default();
+        switch.apply_policy(true, false, false, true);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+
+        switch.activate_app(Some("com.apple.Terminal"));
+        assert!(!switch.shift_event_at(LEFT_SHIFT, true, at(0)));
+        assert!(switch.shift_event_at(LEFT_SHIFT, false, at(40)));
+        assert!(switch.english());
+
+        // 无关配置重载（策略未变）不能冲掉当前和记住的模式
+        switch.apply_policy(true, false, false, true);
+        assert!(switch.english());
+        assert!(switch.activate_app(Some("com.tencent.xinWeChat")));
+        assert!(!switch.english());
+        assert!(switch.activate_app(Some("com.apple.Terminal")));
+        assert!(switch.english());
+
+        // 切换 default_english 策略后清空记忆，并按新默认初始化
+        switch.apply_policy(true, false, true, true);
+        assert!(switch.english());
+        assert!(!switch.activate_app(Some("com.tencent.xinWeChat")));
+        assert!(switch.english());
+
+        // 关掉按应用记忆后清空并退回全局
+        switch.apply_policy(true, false, false, false);
+        assert!(!switch.english());
+    }
+
+    #[test]
+    fn per_app_memory_is_inactive_without_shift_switch() {
+        let mut switch = ModeSwitch::default();
+        switch.apply_policy(false, false, true, true);
+        assert!(!switch.english());
+        assert!(!switch.activate_app(Some("com.apple.Terminal")));
+        assert!(!switch.english());
+    }
+
+    #[test]
+    fn double_shift_vietnamese_is_remembered_per_app() {
+        let mut switch = ModeSwitch::default();
+        switch.apply_policy(true, false, false, true);
+        switch.set_third_enabled(true);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+
+        switch.activate_app(Some("com.apple.Notes"));
+        assert!(!switch.shift_event_at(LEFT_SHIFT, true, at(0)));
+        assert!(!switch.shift_event_at(LEFT_SHIFT, false, at(30)));
+        assert!(!switch.shift_event_at(LEFT_SHIFT, true, at(90)));
+        assert!(switch.shift_event_at(LEFT_SHIFT, false, at(120)));
+        assert!(switch.vietnamese());
+
+        // 切去微信恢复中文，再回备忘录恢复越南语
+        assert!(switch.activate_app(Some("com.tencent.xinWeChat")));
+        assert!(!switch.vietnamese());
+        assert!(!switch.english());
+        assert!(switch.activate_app(Some("com.apple.Notes")));
+        assert!(switch.vietnamese());
     }
 }

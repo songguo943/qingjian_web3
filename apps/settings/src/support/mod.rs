@@ -163,8 +163,8 @@ impl Feature {
             // macOS 只做了单击 Shift，Caps Lock 仍是系统那一套
             Self::SwitchKeyCombos => [No, Yes, Yes],
             Self::SystemCtrlSpace => [No, Yes, No],
-            Self::DefaultEnglish => [Todo, Yes, Yes],
-            Self::RememberModePerApp => [Todo, Yes, Todo],
+            Self::DefaultEnglish => [Yes, Yes, Yes],
+            Self::RememberModePerApp => [Yes, Yes, Todo],
             // macOS 英文模式一律半角
             Self::EnglishPunctuation => [No, Yes, Yes],
             // 要读应用里光标前的字
